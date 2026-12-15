@@ -101,21 +101,21 @@ export const catalogRow = {
 };
 
 test('mirrors the qualified Codex decoder window and tolerated blind spots', () => {
-  assert.deepEqual(CODEX_CATALOG_VERIFIED_RANGE, ['0.154.0', '0.172.0']);
-  for (const version of ['0.154.0-alpha.1', '0.160.1', '0.162.0', '0.162.0-alpha.1', '0.162.1', '0.162.2', '0.163.0', '0.163.1', '0.164.0', '0.165.0', '0.166.0', '0.166.1', '0.167.0', '0.167.1', '0.170.0', '0.171.0', '0.172.0-alpha.1', '0.172.0']) {
+  assert.deepEqual(CODEX_CATALOG_VERIFIED_RANGE, ['0.154.0', '0.177.4']);
+  for (const version of ['0.154.0-alpha.1', '0.160.1', '0.162.0', '0.162.0-alpha.1', '0.162.1', '0.162.2', '0.163.0', '0.163.1', '0.164.0', '0.165.0', '0.166.0', '0.166.1', '0.167.0', '0.167.1', '0.170.0', '0.171.0', '0.172.0-alpha.1', '0.172.0', '0.173.0', '0.174.0', '0.175.0', '0.176.0', '0.177.0', '0.177.4']) {
     assert.equal(codexCatalogRepresentation(`codex_cli_rs/${version}`), 'decode_checked');
   }
   assert.equal(codexCatalogRepresentation('My/host/0.162.0 (Linux; aarch64)'), 'decode_checked');
-  assert.equal(codexCatalogRepresentation('codex_cli_rs/0.172.0'), 'decode_checked');
-  assert.equal(codexCatalogRepresentation('codex_cli_rs/0.172.1'), 'instructions_template');
+  assert.equal(codexCatalogRepresentation('codex_cli_rs/0.177.4'), 'decode_checked');
+  assert.equal(codexCatalogRepresentation('codex_cli_rs/0.177.5'), 'instructions_template');
   const malformed = { ...catalogRow, shell_type: 'unknown-shell' };
-  assert.equal(projectCodexCatalog({ nativeModels: [catalogRow, malformed] }, 'codex_cli_rs/0.172.0').nativeModels.length, 1);
-  assert.equal(projectCodexCatalog({ nativeModels: [catalogRow, malformed] }, 'codex_cli_rs/0.172.1').nativeModels.length, 2);
+  assert.equal(projectCodexCatalog({ nativeModels: [catalogRow, malformed] }, 'codex_cli_rs/0.177.4').nativeModels.length, 1);
+  assert.equal(projectCodexCatalog({ nativeModels: [catalogRow, malformed] }, 'codex_cli_rs/0.177.5').nativeModels.length, 2);
   // Codex 0.171.0 and 0.172.0 add optional multi_agent_tools_in_code_mode and daybreak fields.
   const withNewOptionalFields = { ...catalogRow, multi_agent_tools_in_code_mode: true, daybreak: { enabled: true } };
   assert.equal(codexCatalogDecodable(withNewOptionalFields), true);
-  assert.deepEqual(projectCodexCatalog({ nativeModels: [withNewOptionalFields] }, 'codex_cli_rs/0.172.0').nativeModels[0].daybreak, { enabled: true });
-  assert.equal(projectCodexCatalog({ nativeModels: [withNewOptionalFields] }, 'codex_cli_rs/0.172.0').nativeModels[0].multi_agent_tools_in_code_mode, true);
+  assert.deepEqual(projectCodexCatalog({ nativeModels: [withNewOptionalFields] }, 'codex_cli_rs/0.177.4').nativeModels[0].daybreak, { enabled: true });
+  assert.equal(projectCodexCatalog({ nativeModels: [withNewOptionalFields] }, 'codex_cli_rs/0.177.4').nativeModels[0].multi_agent_tools_in_code_mode, true);
   assert.equal(codexCatalogRepresentation('codex_cli_rs/0.147.0'), 'verbatim');
   assert.equal(codexCatalogRepresentation('other/0.162.0'), 'verbatim');
   assert.equal(codexCatalogDecodable(catalogRow), true);
