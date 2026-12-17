@@ -7,7 +7,7 @@ import { collectRejectedResponse, downstreamAbortSignal, responseWithDownstreamA
 import { Readable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import { request as undiciRequest } from 'undici';
-import { defaultBaseUrl, isClaudeOAuthUpstream, normalizeClaudeBaseUrl, parseClaudeQuotaHeaders, spendingEligibility, STATIC_MODEL_CATALOG } from './domain.js';
+import { COMPASS_DEEPSEEK_MODELS, defaultBaseUrl, isClaudeOAuthUpstream, normalizeClaudeBaseUrl, parseClaudeQuotaHeaders, spendingEligibility, STATIC_MODEL_CATALOG } from './domain.js';
 import { buildClaudeModelsResponse, isClaudeModelsRequest, resolveClaudeModelListId } from './claude-models.js';
 import { DEFAULT_SCOPE_ID } from './store.js';
 import { MODEL_LISTING_TTL_MS, modelCatalogForStore } from './codex-model-catalog.js';
@@ -427,7 +427,7 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
       hideChatUsage: upstream.type === 'compass' && sourcePath === '/v1/chat/completions' && payload?.stream_options?.include_usage !== true,
       sanitizePublicResponses: upstream.type === 'codex' && path === '/v1/responses',
       publicResponsesNamespaces: path === '/v1/responses' ? toolNamespaces(codexPayload.tools) : undefined,
-      store, upstream, attemptId, startedAt, payload, accounting, lifecycle,
+      store, upstream, attemptId, startedAt, payload: dispatchPayload, accounting, lifecycle,
       responseStatusCode: response.status,
       responseOptions: { ...responseOptions, modelsEtag },
       upstreamDeadlines,
@@ -486,7 +486,7 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
   }
   if (admission) store.settleUpstreamAttempt(upstream.id, admission, { class: 'success', retryable: false });
   recoverClaudeSession?.();
-  settleUsage(store, upstream, attemptId, startedAt, terminalBody, payload, accounting, lifecycle, response.status);
+  settleUsage(store, upstream, attemptId, startedAt, terminalBody, dispatchPayload, accounting, lifecycle, response.status);
   const nativeLease = req.nativeTurnLease;
   if (nativeLease) {
     nativeWriteStarted(nativeLease);
@@ -653,7 +653,7 @@ async function connectionTestModel(store, upstream, modelCatalog, options) {
     }
   } else {
     models = STATIC_MODEL_CATALOG
-      .filter(({ owned_by: owner }) => owner === 'compass')
+      .filter(({ owned_by: owner, id }) => owner === 'compass' && !COMPASS_DEEPSEEK_MODELS.includes(id))
       .map(({ id }) => id);
   }
   return cheapestPricedModel(models || []);

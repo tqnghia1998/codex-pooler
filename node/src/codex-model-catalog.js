@@ -2,6 +2,8 @@ import { terminalRuntimeAuthDenial } from './runtime-auth.js';
 import { collectRejectedResponse } from './upstream-response-lifecycle.js';
 import { createHash } from 'node:crypto';
 import {
+  compassDeepSeekModelIds,
+  COMPASS_DEEPSEEK_MODELS,
   DEFAULT_CODEX_BASE_URL,
   STATIC_MODEL_CATALOG,
   normalizeBaseUrl
@@ -119,10 +121,11 @@ export class CodexModelCatalog {
       return [{ id, entry }];
     });
     const accountCatalogs = accountEntries.filter(({ entry }) => entry.hasCatalog);
+    const deepSeekIds = compassDeepSeekModelIds(this.store.listForModelCatalog(scopeId));
     const aggregated = this.cachedAggregation(
-      `scope:${scopeCatalogSignature(this.store, scopeId)}:${accountCatalogs.map(({ id, entry }) => `${id}:${entry.revision}:${catalogIsFresh(entry, now, freshTtlMs)}`).join(',')}`,
+      `scope:${deepSeekIds.join(',')}:${scopeCatalogSignature(this.store, scopeId)}:${accountCatalogs.map(({ id, entry }) => `${id}:${entry.revision}:${catalogIsFresh(entry, now, freshTtlMs)}`).join(',')}`,
       accountCatalogs.map(({ entry }) => ({ models: entry.models, fresh: catalogIsFresh(entry, now, freshTtlMs) })),
-      (id) => this.store.modelAllowed(scopeId, id)
+      (id) => this.store.modelAllowed(scopeId, id) && (!COMPASS_DEEPSEEK_MODELS.includes(id) || deepSeekIds.includes(id))
     );
     const status = catalogStatus(
       accountEntries.map(({ entry }) => entry),
@@ -151,10 +154,13 @@ export class CodexModelCatalog {
     const entries = upstreams.map(({ id }) => this.currentEntry(id));
     const accountModels = entries.flatMap((entry) => entry?.hasCatalog
       ? [{ models: entry.models, fresh: catalogIsFresh(entry, now, freshTtlMs) }] : []);
+    const deepSeekIds = compassDeepSeekModelIds(upstreams);
     const providerAllowed = (id) => this.store.modelAllowed(scopeId, id)
-      && !upstreams.some((upstream) => upstream.type === 'codex' && STATIC_MODEL_CATALOG.find((row) => row.id === id)?.owned_by === 'compass');
+      && (COMPASS_DEEPSEEK_MODELS.includes(id)
+        ? deepSeekIds.includes(id)
+        : !upstreams.some((upstream) => upstream.type === 'codex' && STATIC_MODEL_CATALOG.find((row) => row.id === id)?.owned_by === 'compass'));
     const aggregated = this.cachedAggregation(
-      `accounts:${scopeCatalogSignature(this.store, scopeId)}:${upstreams.map((upstream, index) => `${upstream.id}:${upstream.type}:${entries[index]?.revision || 0}:${catalogIsFresh(entries[index], now, freshTtlMs)}`).join(',')}`,
+      `accounts:${deepSeekIds.join(',')}:${scopeCatalogSignature(this.store, scopeId)}:${upstreams.map((upstream, index) => `${upstream.id}:${upstream.type}:${entries[index]?.revision || 0}:${catalogIsFresh(entries[index], now, freshTtlMs)}`).join(',')}`,
       accountModels,
       providerAllowed
     );
@@ -584,7 +590,7 @@ function aggregateCatalog(accountModels, modelAllowed) {
   const liveById = new Map();
   for (const { models, fresh } of accountModels) {
     for (const model of models) {
-      if (!modelAllowed(model.id)) continue;
+      if (!modelAllowed(model.id) || COMPASS_DEEPSEEK_MODELS.includes(model.id)) continue;
       const candidates = liveById.get(model.id) || [];
       candidates.push({ native: model.native, fresh });
       liveById.set(model.id, candidates);
@@ -596,14 +602,15 @@ function aggregateCatalog(accountModels, modelAllowed) {
     ...STATIC_MODEL_CATALOG.map(({ id }) => id).filter(modelAllowed),
     ...[...liveById.keys()].filter((id) => !staticById.has(id)).sort((left, right) => left.localeCompare(right))
   ];
-  const nativeModels = orderedIds.map((id) => {
+  const models = orderedIds.map((id) => {
     const live = chooseNativeRow(liveById.get(id) || []);
     const fallback = staticById.get(id);
     return live
       ? { ...(fallback || { object: 'model', owned_by: 'codex' }), ...live, id }
       : fallback;
   });
-  const publicModels = nativeModels.map(({ id, context_window, max_input_tokens, max_output_tokens }) => ({
+  const nativeModels = models.filter(({ id }) => !COMPASS_DEEPSEEK_MODELS.includes(id));
+  const publicModels = models.map(({ id, context_window, max_input_tokens, max_output_tokens }) => ({
     id,
     object: 'model',
     owned_by: staticById.get(id)?.owned_by === 'compass' ? 'compass' : 'codex',

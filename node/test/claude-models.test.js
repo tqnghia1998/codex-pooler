@@ -133,3 +133,18 @@ test('scoped model lists keep Compass defaults alongside allowed Claude models',
   assert.ok(ids(['claude', 'compass']).includes('claude-fable-5-1-dd-ylno-tnanet'));
   assert.deepEqual(ids([]), []);
 });
+
+test('only an authorized Compass account can advertise the reserved DeepSeek IDs', () => {
+  const claude = { id: 'claude', type: 'claude', metadata: { models: [
+    { name: 'deepseek-v4.1-flash' },
+    { name: 'claude-sonnet-5', alias: 'deepseek-v4.1-flash-1017' }
+  ] } };
+  const compass = { id: 'compass', type: 'compass', routing: { models: ['deepseek-v4.1-flash'] } };
+  const upstreams = [claude, compass];
+  const store = { listForModelCatalog: () => upstreams, get: (id) => upstreams.find((item) => item.id === id) };
+  const deepSeekIds = (upstreamIds) => buildClaudeModelsResponse(store, 'default', { disableClaudeCloakMode: true }, { upstreamIds })
+    .data.map(({ id }) => id).filter((id) => id.startsWith('deepseek-'));
+  assert.deepEqual(deepSeekIds(['claude']), []);
+  assert.deepEqual(deepSeekIds(['compass']), ['deepseek-v4.1-flash']);
+  assert.deepEqual(deepSeekIds(['claude', 'compass']), ['deepseek-v4.1-flash']);
+});

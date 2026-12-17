@@ -59,7 +59,7 @@ async function close(server) {
 
 test('caches live Codex models across listing routes while preserving the static fallback', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-models-'));
-  const { store } = configuredStore(dir, { compass: true });
+  const { store, compassUpstream } = configuredStore(dir, { compass: true });
   let calls = 0;
   const { server, base } = await start(store, async (url, options) => {
     calls += 1;
@@ -70,6 +70,7 @@ test('caches live Codex models across listing routes while preserving the static
     return new Response(JSON.stringify({
       models: [
         { slug: 'gpt-new-live', input_modalities: ['text'], token: 'must-not-leak' },
+        { slug: 'deepseek-v4.1-flash', context_window: 1_024 },
         { slug: 'gpt-6-sol', context_window: calls === 1 ? 500_000 : 272_000, max_output_tokens: 64_000 }
       ]
     }), { status: 200 });
@@ -81,6 +82,7 @@ test('caches live Codex models across listing routes while preserving the static
     assert.deepEqual(listed.map((model) => model.id), [
       'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra-law', 'gpt-6-rosalind', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6.2-astra', 'gpt-6.2-sol',
       'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5', 'glm-5.3-flash', 'kimi-k3',
+      'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
       'gpt-new-live'
     ]);
     for (const id of ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']) {
@@ -96,14 +98,57 @@ test('caches live Codex models across listing routes while preserving the static
       assert.equal(listed.find((model) => model.id === id).max_output_tokens, 128_000);
     }
     assert.equal(listed.find((model) => model.id === 'kimi-k3').max_output_tokens, undefined);
+    assert.equal(listed.find(({ id }) => id === 'deepseek-v4.1-flash').context_window, 1_048_576);
     const backend = await gatewayFetch(base, '/backend-api/codex/models');
     assert.match(backend.headers.get('etag'), /^W\/"cp-models-v1-[a-f0-9]{64}"$/);
     const backendBody = await backend.json();
     assert.equal(backendBody.models.find(({ id }) => id === 'gpt-new-live').token, undefined);
+    assert.ok(backendBody.models.every(({ id }) => !id.startsWith('deepseek-')));
     assert.equal(backendBody.models.find(({ id }) => id === 'gpt-6-sol').context_window, 500_000);
     const alias = await gatewayFetch(base, '/backend-api/codex/v1/models');
     assert.equal((await alias.json()).models.find(({ id }) => id === 'gpt-6-sol').context_window, 500_000);
+    store.update(compassUpstream.id, { routing: { models: ['deepseek-v4.1-flash-1017'] } });
+    const restricted = await gatewayFetch(base, '/v1/models');
+    const deepSeekIds = ({ data }) => data.map(({ id }) => id).filter((id) => id.startsWith('deepseek-'));
+    assert.deepEqual(deepSeekIds(await restricted.json()), ['deepseek-v4.1-flash-1017']);
+    const scoped = modelCatalogForStore(store).scopedAccountCatalog(compassUpstream.id);
+    assert.deepEqual(deepSeekIds({ data: scoped.publicModels }), ['deepseek-v4.1-flash-1017']);
     assert.equal(calls, 1);
+  } finally {
+    await close(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('routes DeepSeek inference across all three public HTTP endpoints through Compass', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-deepseek-'));
+  const { store, codexUpstream, compassUpstream } = configuredStore(dir, { compass: true });
+  const calls = [];
+  const { server, base } = await start(store, async (url, options) => {
+    const target = new URL(url);
+    const payload = JSON.parse(options.body);
+    calls.push(target.pathname);
+    assert.equal(target.host, 'compass.llm.shopee.io');
+    assert.equal(options.headers.authorization, 'Bearer compass-secret');
+    return Response.json({ model: payload.model, price_cost: 0.01 });
+  });
+  try {
+    for (const [path, model, body] of [
+      ['/responses', 'deepseek-v4.1-flash', { input: 'hello' }],
+      ['/chat/completions', 'deepseek-v4.1-flash-1017', { messages: [{ role: 'user', content: 'hello' }] }],
+      ['/messages', 'deepseek-v4.1-flash', { max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] }]
+    ]) {
+      const response = await gatewayFetch(base, `/v1${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ ...body, model })
+      });
+      assert.equal(response.status, 200, path);
+      assert.equal((await response.json()).model, model);
+    }
+    assert.deepEqual(calls, ['/compass-api/v1/responses', '/compass-api/v1/chat/completions', '/compass-api/v1/messages']);
+    assert.equal(store.get(compassUpstream.id).spending.spentCostMicros, 30_000);
+    assert.equal(store.get(codexUpstream.id).spending.spentCostMicros, 0);
   } finally {
     await close(server);
     rmSync(dir, { recursive: true, force: true });
