@@ -1,4 +1,4 @@
-import { claudeMetadataModelConfigs, claudeMetadataModelExcluded, isClaudeOAuthUpstream, STATIC_MODEL_CATALOG } from './domain.js';
+import { COMPASS_DEEPSEEK_MODELS, claudeMetadataModelConfigs, claudeMetadataModelExcluded, compassDeepSeekModelIds, isClaudeOAuthUpstream, STATIC_MODEL_CATALOG } from './domain.js';
 
 const CLAUDE_LIST_PREFIX = 'claude-fable-5-1-dd-';
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -24,13 +24,13 @@ export function resolveClaudeModelListId(value) {
 export function buildClaudeModelsResponse(store, scopeId = 'default', claudeConfig = null, { upstreamIds = null } = {}) {
   const allowed = upstreamIds === null ? null : new Set(upstreamIds);
   const visible = typeof store?.listForModelCatalog === 'function'
-    ? store.listForModelCatalog(scopeId).filter((entry) => entry?.type === 'claude')
+    ? store.listForModelCatalog(scopeId)
     : (store?.list?.(scopeId) || [])
-      .filter((entry) => entry?.type === 'claude')
       .map((entry) => store.get(entry.id, scopeId))
       .filter(Boolean);
-  const upstreams = allowed === null ? visible : visible.filter((entry) => allowed.has(entry.id));
-  const compassAllowed = allowed !== null && [...allowed].some((id) => store?.get?.(id, scopeId)?.type === 'compass');
+  const upstreams = visible.filter((entry) => entry.type === 'claude' && (allowed === null || allowed.has(entry.id)));
+  const compass = allowed === null ? visible : [...allowed].map((id) => store?.get?.(id, scopeId)).filter(Boolean);
+  const compassAllowed = allowed !== null && compass.some(({ type }) => type === 'compass');
   const rows = new Map();
   const staticModels = STATIC_MODEL_CATALOG.filter((model) => model.id.startsWith('claude-'));
   const staticById = new Map(staticModels.map((model) => [model.id, model]));
@@ -50,12 +50,14 @@ export function buildClaudeModelsResponse(store, scopeId = 'default', claudeConf
   };
 
   const addModelWithAliases = (upstream, sourceId, source = null) => {
+    if (COMPASS_DEEPSEEK_MODELS.includes(sourceId.toLowerCase())) return;
     const aliases = claudeAliases(upstream, claudeConfig)
-      .filter((alias) => alias.name.toLowerCase() === String(sourceId).toLowerCase());
+      .filter((alias) => alias.name.toLowerCase() === sourceId.toLowerCase());
     // CPA's `fork` flag controls the listing only: a fork keeps the original
     // model alongside the alias, while a rename replaces the original ID.
     if (!aliases.length || aliases.some((alias) => alias.fork)) add(sourceId, source, { owned_by: 'claude' });
     for (const alias of aliases) {
+      if (COMPASS_DEEPSEEK_MODELS.includes(alias.alias.toLowerCase())) continue;
       add(alias.alias, source, {
         owned_by: 'claude',
         ...(alias.displayName ? { display_name: alias.displayName } : {})
@@ -65,6 +67,10 @@ export function buildClaudeModelsResponse(store, scopeId = 'default', claudeConf
 
   if (compassAllowed || (allowed === null && !upstreams.length)) {
     for (const model of staticModels) add(model.id, model, { owned_by: 'claude' });
+  }
+  const deepSeekIds = compassDeepSeekModelIds(compass);
+  for (const model of STATIC_MODEL_CATALOG) {
+    if (deepSeekIds.includes(model.id) && store?.modelAllowed?.(scopeId, model.id) !== false) add(model.id, model);
   }
   for (const upstream of upstreams) {
     const configuredModels = claudeMetadataModelConfigs(upstream);

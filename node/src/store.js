@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import {
+  COMPASS_DEEPSEEK_MODELS,
   createUpstream,
   claudeModelNameVariants,
   claudeMetadataModelExcluded,
@@ -1768,6 +1769,7 @@ function filterRoutingCandidates(candidates, predicate, exclude, code) {
 }
 
 function candidateExclusionCode(upstream, model, requirements, { ignoreModelRestrictions, ignoreQuotaCooldown, modelSupport, routeClass, now, claudeConfig = null, allowLegacyClaudeApiKey = false }) {
+  if (upstream.type !== 'compass' && COMPASS_DEEPSEEK_MODELS.includes(String(model || '').trim().toLowerCase())) return 'model_not_supported';
   if (upstream.type === 'claude' && !allowLegacyClaudeApiKey && !isSupportedClaudeOAuthUpstream(upstream)) return 'claude_oauth_required';
   if (upstream.type === 'claude' && !ignoreModelRestrictions && claudeModelPrefixMismatch(upstream, model)) return 'upstream_model_prefix_mismatch';
   if (!ignoreQuotaCooldown && !claudeCoolingDisabled(upstream, claudeConfig) && modelCooldownBlocks(upstream, model, now)) return 'upstream_model_cooldown';

@@ -823,7 +823,7 @@ test('serves the CRUD, priced usage, cap, and eligibility API', async () => {
       accountCount: 0,
       attemptedAccountCount: 0,
       freshAccountCount: 0,
-      modelCount: 19,
+      modelCount: 21,
       lastSuccessAt: null,
       lastFailureAt: null,
       lastFailureClass: null

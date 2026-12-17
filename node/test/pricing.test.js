@@ -84,6 +84,9 @@ test('reads every Compass price field: price_cost (OpenAI), price_cost_usd (Anth
   assert.equal(extractUsage({ type: 'response.completed', response: { usage: tokens, price_cost: 0.42 } }).upstreamCostMicros, 420_000);
   assert.equal(extractUsage({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1 }, price_cost: '0.01' }).upstreamCostMicros, 10_000);
   assert.equal(extractUsage({ usage: { price_cost: 0.42 } }).upstreamCostMicros, 420_000);
+  assert.equal(extractUsage({ price_cost: 0.42 }).upstreamCostMicros, 420_000);
+  assert.deepEqual(extractUsage({ usage: { input_tokens: -1, price_cost: 0.42 } }), { upstreamCostMicros: 420_000 });
+  assert.deepEqual(extractUsage({ usage: { input_tokens: 10, cached_input_tokens: 11 }, price_cost: 0.42 }), { upstreamCostMicros: 420_000 });
   assert.equal(extractUsage({ usage: tokens }).upstreamCostMicros, undefined);
 });
 
@@ -211,4 +214,24 @@ test('prices Claude 1-hour cache writes at twice the input rate', () => {
   const malformed = extractUsage({ usage: { input_tokens: 10, output_tokens: 10, cache_creation_input_tokens: 100, cache_creation: { ephemeral_1h_input_tokens: -1 } } });
   assert.equal(malformed.cacheWrite1hTokens, undefined);
   assert.equal(priceUsage(['claude-opus-5-5'], malformed).settledCostMicros, 740);
+});
+
+test('prices only the documented Compass DeepSeek IDs at Beijing peak and off-peak rates', () => {
+  const usage = { inputTokens: 2_000_000, cachedInputTokens: 1_000_000, cacheWriteTokens: 500_000, outputTokens: 1_000_000 };
+  for (const model of ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017']) {
+    for (const [time, micros] of [
+      ['2026-12-18T00:59:59.999Z', 481_920],
+      ['2026-12-18T01:00:00.000Z', 240_960],
+      ['2026-12-18T04:00:00.000Z', 481_920],
+      ['2026-12-18T06:00:00.000Z', 240_960],
+      ['2026-12-18T10:00:00.000Z', 481_920],
+      ['2026-12-19T01:00:00.000Z', 481_920]
+    ]) {
+      assert.equal(priceUsage(model, usage, time).settledCostMicros, micros, `${model} ${time}`);
+    }
+  }
+  assert.equal(isPricedModel('deepseek-v4.1-flash', Date.parse('2026-12-16T23:59:59.999Z')), false);
+  assert.equal(isPricedModel('deepseek-v4.1-flash-9999'), false);
+  assert.equal(isPricedModel('deepseek-v4.1-flash-deepseek-cn'), false);
+  assert.equal(priceUsage('deepseek-v4.1-flash', usage, '2026-12-18T01:00:00.000Z', 'ultrafast'), null);
 });

@@ -4,6 +4,14 @@ import {
   OPENAI_PRICING_GENERATED_AT,
   OPENAI_PRICING_VERSION
 } from './openai-pricing-snapshot.js';
+import { COMPASS_DEEPSEEK_MODELS } from './domain.js';
+
+// Compass Tencent TokenHub USD per 1M tokens, including documented discounts.
+// Cache writes are charged at the regular input rate.
+const COMPASS_DEEPSEEK_PRICES = COMPASS_DEEPSEEK_MODELS.map((model) => ({
+  ...price(model, [0.096, 0.00192, 0.096, 0.384], 'compass-tokenhub-2026-12-17', 'standard', '2026-12-17T00:00:00Z'),
+  beijingPeakRates: { input: 0.048, cachedInput: 0.00096, cacheWrite: 0.048, output: 0.192 }
+}));
 
 // OpenAI bills a separate long-context bucket once input exceeds this many tokens.
 const LONG_CONTEXT_INPUT_TOKEN_THRESHOLD = 272_000;
@@ -29,6 +37,7 @@ const ANTHROPIC_PRICES = [
 const PRICES = withClaudeCacheWriteRates([
   ...OPENAI_PRICES,
   ...ANTHROPIC_PRICES,
+  ...COMPASS_DEEPSEEK_PRICES,
   price('claude-sonnet-5-5', [2, 0.2, 2.5, 10], 'anthropic-list-2026-09-28', 'standard', '2026-09-28T00:00:00Z'),
   price('claude-sonnet-5', [2, 0.2, 2.5, 10], 'anthropic-list-2026-05-27-intro', 'standard', '2026-01-01T00:00:00Z'),
   price('claude-sonnet-5', [3, 0.3, 3.75, 15], 'anthropic-list-2026-05-27-standard', 'standard', '2026-09-01T00:00:00Z'),
@@ -48,8 +57,7 @@ function price(model, [input, cachedInput, cacheWrite, output], priceVersion, ti
 }
 
 export function extractUsage(body) {
-  const usage = usageObject(body);
-  if (!usage) return null;
+  const usage = usageObject(body) || {};
   const input = integer(first(usage, ['input_tokens'], ['prompt_tokens']));
   const output = integer(first(usage, ['output_tokens'], ['completion_tokens']));
   const cached = integer(first(usage, ['cached_input_tokens'], ['cache_read_input_tokens'], ['input_tokens_details', 'cached_tokens'], ['prompt_tokens_details', 'cached_tokens']));
@@ -59,11 +67,12 @@ export function extractUsage(body) {
   const total = integer(usage.total_tokens);
   // Compass may report the price beside usage rather than inside it.
   const cost = upstreamCostMicros(usage) ?? upstreamCostMicros(body?.response) ?? upstreamCostMicros(body?.message) ?? upstreamCostMicros(body);
-  if ([input, output, cached, cacheWrite, reasoning, total].some((value) => value === false)) return null;
+  const reportedCost = cost === undefined ? null : { upstreamCostMicros: cost };
+  if ([input, output, cached, cacheWrite, reasoning, total].some((value) => value === false)) return reportedCost;
   if ([input, output, cached, cacheWrite].every((value) => value === undefined) && cost === undefined) return null;
   const anthropic = Object.hasOwn(usage, 'cache_read_input_tokens') || Object.hasOwn(usage, 'cache_creation_input_tokens');
   const inputTokens = input === undefined ? undefined : input + (anthropic ? (cached || 0) + (cacheWrite || 0) : 0);
-  if (inputTokens !== undefined && (cached || 0) + (cacheWrite || 0) > inputTokens) return null;
+  if (inputTokens !== undefined && (cached || 0) + (cacheWrite || 0) > inputTokens) return reportedCost;
   // The served model is what gets billed, so it has to survive stream merging: the usage object is all settlement sees.
   const model = string(body?.model ?? body?.response?.model ?? body?.message?.model);
   return {
@@ -196,10 +205,19 @@ export function resolvePrice(models, tier, timestamp, inputTokens, prices = PRIC
       : ['default', 'short_context'];
     for (const physicalBucket of preferredBuckets) {
       const snapshot = generation.find((row) => row.bucket === physicalBucket);
-      if (snapshot) return snapshot;
+      if (snapshot) {
+        return snapshot.beijingPeakRates && compassPeakHours(timestamp) ? { ...snapshot, ...snapshot.beijingPeakRates } : snapshot;
+      }
     }
   }
   return null;
+}
+
+function compassPeakHours(timestamp) {
+  const beijing = new Date(timestamp + 8 * 60 * 60 * 1000);
+  const day = beijing.getUTCDay();
+  const hour = beijing.getUTCHours();
+  return day >= 1 && day <= 5 && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18));
 }
 
 function preferred(snapshots, key, wanted, fallback) {
@@ -218,7 +236,8 @@ function modelCandidates(models) {
     for (let index = parts.length - 1; index > 0; index -= 1) {
       if (!/^(?:v)?\d+(?:[._]\d+)*$/i.test(parts[index])) arbitrary += 1;
       if (arbitrary > 1) break;
-      candidates.push(parts.slice(0, index).join('-'));
+      const prefix = parts.slice(0, index).join('-');
+      if (!COMPASS_DEEPSEEK_MODELS.includes(prefix)) candidates.push(prefix);
     }
   }
   return [...new Set(candidates)];

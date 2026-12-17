@@ -13,14 +13,24 @@ const GPT_1050K_MODELS = new Set([
 const CLAUDE_1M_MODELS = new Set([
   'claude-opus-5-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-5-5'
 ]);
+export const COMPASS_DEEPSEEK_MODELS = Object.freeze(['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017']);
+
+export function compassDeepSeekModelIds(upstreams) {
+  const compass = upstreams.filter(({ type }) => type === 'compass');
+  return COMPASS_DEEPSEEK_MODELS.filter((model) => compass.some(({ routing }) =>
+    !routing?.models?.length || routing.models.includes(model)
+  ));
+}
+
 export const STATIC_MODEL_CATALOG = Object.freeze([
   ...OPENAI_MODEL_IDS,
   'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5',
-  'glm-5.3-flash', 'kimi-k3'
+  'glm-5.3-flash', 'kimi-k3', ...COMPASS_DEEPSEEK_MODELS
 ].map((id) => Object.freeze({
   id,
   object: 'model',
-  owned_by: id.startsWith('claude-') ? 'compass' : 'codex',
+  owned_by: id.startsWith('claude-') || COMPASS_DEEPSEEK_MODELS.includes(id) ? 'compass' : 'codex',
+  ...(COMPASS_DEEPSEEK_MODELS.includes(id) ? { context_window: 1_048_576, max_input_tokens: 1_048_576, max_output_tokens: 393_216 } : {}),
   ...(GPT_1050K_MODELS.has(id) ? { context_window: 1_050_000, max_output_tokens: 128_000 } : {}),
   ...(CLAUDE_1M_MODELS.has(id) ? { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000 } : {}),
   ...(id === 'glm-5.3-flash' ? { context_window: 1_000_000, max_output_tokens: 128_000 } : {}),
