@@ -218,7 +218,7 @@ test('prices Claude 1-hour cache writes at twice the input rate', () => {
 
 test('prices only the documented Compass DeepSeek IDs at Beijing peak and off-peak rates', () => {
   const usage = { inputTokens: 2_000_000, cachedInputTokens: 1_000_000, cacheWriteTokens: 500_000, outputTokens: 1_000_000 };
-  for (const model of ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017']) {
+  for (const model of ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214']) {
     for (const [time, micros] of [
       ['2026-12-18T00:59:59.999Z', 481_920],
       ['2026-12-18T01:00:00.000Z', 240_960],
