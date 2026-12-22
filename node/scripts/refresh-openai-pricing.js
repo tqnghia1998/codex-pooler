@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_SOURCE_URL = 'https://icoretech.github.io/openai-json-pricing/pricing.json';
 const DEFAULT_EFFECTIVE_AT = '2026-01-01T00:00:00Z';
-const DEFAULT_MODELS = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra-law', 'gpt-6-rosalind', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6.2-astra', 'gpt-6.2-sol'];
+const DEFAULT_MODELS = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra-law', 'gpt-6-rosalind', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra'];
 // These reviewed specialist models publish only standard-tier prices.
 const STANDARD_ONLY_MODELS = new Set(['gpt-6-astra-law', 'gpt-6-rosalind']);
 const REQUIRED_TIER_MAP = Object.freeze({ standard: 'standard', fast: 'priority' });
