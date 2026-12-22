@@ -35,11 +35,11 @@
     "targetPath": "/backend-api/codex/responses",
     "fingerprint": {
       "version": 1,
-      "hash": "21d78d09c3d100303bdb890b5e5e8171",
+      "hash": "e074c8f19151d14ec4c0e49f1eeb3a6c",
       "values": {
-        "user-agent": "codex_cli_rs/0.177.4",
+        "user-agent": "codex_cli_rs/0.179.0",
         "originator": "codex_cli_rs",
-        "version": "0.177.4"
+        "version": "0.179.0"
       }
     },
     "projection": {

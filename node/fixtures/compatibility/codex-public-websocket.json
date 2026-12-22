@@ -29,11 +29,11 @@
     "targetPath": "/backend-api/codex/responses",
     "fingerprint": {
       "version": 1,
-      "hash": "7747e28aca57c3b5c277ec2c61b66049",
+      "hash": "b98f33fa8ba97fcd1e310f02e9ebcc10",
       "values": {
-        "user-agent": "codex_cli_rs/0.177.4",
+        "user-agent": "codex_cli_rs/0.179.0",
         "originator": "codex_cli_rs",
-        "version": "0.177.4",
+        "version": "0.179.0",
         "openai-beta": "responses_websockets=2026-02-06"
       }
     },

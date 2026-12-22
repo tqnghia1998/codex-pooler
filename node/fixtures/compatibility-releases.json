@@ -6,32 +6,32 @@
       "id": "codex",
       "family": "codex",
       "package": "@openai/codex",
-      "version": "0.177.4",
-      "integrity": "sha512-lfogbYX9uDPAxBbIsVx1RbkYqwmi3Ir8EtY5O/yc3C2/lw0wFT91gNxh52Pv3jAymVjG67t5xByWEms3IX7rpw==",
+      "version": "0.179.0",
+      "integrity": "sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA==",
       "profile": "codex-public-sse",
       "platforms": {
         "darwin-arm64": {
           "package": "@openai/codex",
-          "version": "0.177.4-darwin-arm64",
-          "integrity": "sha512-3oTLmYi96o82dAFaxdxj0k1csY1Jw4if54aIrYUB1rE5UWNPv/mLzCQW9R4HjsVkuAOn4PUltYc41IJMDBh/9Q==",
+          "version": "0.179.0-darwin-arm64",
+          "integrity": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
           "executable": "vendor/aarch64-apple-darwin/bin/codex"
         },
         "darwin-x64": {
           "package": "@openai/codex",
-          "version": "0.177.4-darwin-x64",
-          "integrity": "sha512-bOV0V5q7fUYrZngA2WTbhifGigA1OR4ihub5oBkiokG8uBtoeBoZm7cg4icYQPhqpcB/tuR2doKMa9xZKSFpuQ==",
+          "version": "0.179.0-darwin-x64",
+          "integrity": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
           "executable": "vendor/x86_64-apple-darwin/bin/codex"
         },
         "linux-arm64": {
           "package": "@openai/codex",
-          "version": "0.177.4-linux-arm64",
-          "integrity": "sha512-vjnkpPe0ZsQRgJSin3gjQ7pxkwXwjNKl6JCVna1aATurelz76ezktRGvjhkZY+T8GK/bGsjFiBgVAtOXt1nM1Q==",
+          "version": "0.179.0-linux-arm64",
+          "integrity": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
           "executable": "vendor/aarch64-unknown-linux-musl/bin/codex"
         },
         "linux-x64": {
           "package": "@openai/codex",
-          "version": "0.177.4-linux-x64",
-          "integrity": "sha512-DRvCCqRt4krDATyxcEYVHHniCshGkSlDOAyZXp0APe1y9F3ZFlDnNKZSnGVtQVUPhjR/h5t4GeT8jCp/kUnfFw==",
+          "version": "0.179.0-linux-x64",
+          "integrity": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
           "executable": "vendor/x86_64-unknown-linux-musl/bin/codex"
         }
       }
@@ -40,32 +40,32 @@
       "id": "claude-code",
       "family": "claude-code",
       "package": "@anthropic-ai/claude-code",
-      "version": "2.1.345",
-      "integrity": "sha512-mwifXFrbs/WOR1o1l8ID+yRf4WJX8NHnsJa9ptIXQ6fa0x3V2daTM+reUH+1TweENbxwLVa05UwdPDbCiiL3cg==",
+      "version": "2.1.352",
+      "integrity": "sha512-SJ3an3uMjSlPEeon8Gwn1y0fv8/tyV8KJue8NJyrY8OvsSZEodkoBW4C7I2M6d/PJhxRI20U8Kv5O1Bf0XA9xQ==",
       "profile": "compass-anthropic-messages",
       "platforms": {
         "darwin-arm64": {
           "package": "@anthropic-ai/claude-code-darwin-arm64",
-          "version": "2.1.345",
-          "integrity": "sha512-fE5Cd9hVACGUHwWNV8/x1f94Zvxo7yyqc+ikFK/1cJ2yrgXVxtZGk6QjjMMaCDb2MdoM4BB8GTpIWzIrbM0Bfw==",
+          "version": "2.1.352",
+          "integrity": "sha512-nFQT/8DKTi9isnACGbYzaaeokR9BlgUmVHGpw+f7XINBPtgTz4SBthcPH2wiHWDoTVOSIoC+NsBmTarVZvi2bA==",
           "executable": "claude"
         },
         "darwin-x64": {
           "package": "@anthropic-ai/claude-code-darwin-x64",
-          "version": "2.1.345",
-          "integrity": "sha512-6mPVd1ubbzBU1VsyczZLUVt8q/EDLOkCPGRzY65U7CNgMPgktso4K+61mep2tHf6UXwGWMRPbaludRa/aLl14g==",
+          "version": "2.1.352",
+          "integrity": "sha512-ZN5ys1kvL3ysgHumEdwsZTvChLmmwQb2ENRE9o0I0hFPp/lom4IJ/AAfG/yVjIR3MHjTW2p4ScWSVKZ/vT/Ukw==",
           "executable": "claude"
         },
         "linux-arm64": {
           "package": "@anthropic-ai/claude-code-linux-arm64",
-          "version": "2.1.345",
-          "integrity": "sha512-5mhdTtwepDcVBffxmR649nnhUNcaQIhTmE/yw2MTwPoXJMP62Fk5gqPdeeo1LlpQGdZ0L11qgmPvKtXQSKrX5g==",
+          "version": "2.1.352",
+          "integrity": "sha512-O81z5EDWzCrJ6dHF53qDSODrD3Y2wnX2LkNanvryS9e3kkXXYQHiX4kdUQEgDz5ajDT/+sL1XZSpiw7nBIt7EQ==",
           "executable": "claude"
         },
         "linux-x64": {
           "package": "@anthropic-ai/claude-code-linux-x64",
-          "version": "2.1.345",
-          "integrity": "sha512-HcfJXv9E7pq1c+vT5/geTkETr8zO+qcxBuRxbJy4qd+Foo+uNPPs+KUoyn31uby9xWJu9+Y8MrEQOD/AfnzeBg==",
+          "version": "2.1.352",
+          "integrity": "sha512-vQxyky4iTGbBPk9U8I4LGM7TR7M2pqfxhuMtGp5naZCjBB6nPeCOs61EgMmPrcGwq89/Q9EjNnOV9U1rCVWzBQ==",
           "executable": "claude"
         }
       }

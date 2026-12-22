@@ -18,6 +18,17 @@ test('prices GPT-6.2 dated models and switches Ultrafast at the exact cutoff', (
   }
 });
 
+test('prices GPT-6.3 Astra standard and priority usage at the context boundary', () => {
+  const model = 'gpt-6.3-astra';
+  const at = '2026-12-22T00:00:00Z';
+  const usage = { inputTokens: 272_000, outputTokens: 100 };
+  assert.equal(isPricedModel(model, Date.parse(at)), true);
+  assert.equal(priceUsage(model, usage, at).settledCostMicros, 2_180_000);
+  assert.equal(priceUsage(model, usage, at, 'priority').settledCostMicros, 4_360_000);
+  assert.equal(priceUsage(model, { ...usage, inputTokens: 272_001 }, at).settledCostMicros, 4_358_016);
+  assert.equal(priceUsage(model, { ...usage, inputTokens: 272_001 }, at, 'priority').settledCostMicros, 8_716_032);
+});
+
 test('selects the cheapest priced model and preserves provider order as fallback', () => {
   assert.equal(cheapestPricedModel(['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra']), 'gpt-5.6-luna');
   assert.equal(cheapestPricedModel(['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5']), 'claude-sonnet-5');
