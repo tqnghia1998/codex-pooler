@@ -29,6 +29,16 @@ test('prices GPT-6.3 Astra standard and priority usage at the context boundary',
   assert.equal(priceUsage(model, { ...usage, inputTokens: 272_001 }, at, 'priority').settledCostMicros, 8_716_032);
 });
 
+test('prices the current Claude 5.6 and Fable 5.2 models', () => {
+  const at = '2026-12-27T12:00:00Z';
+  const usage = { inputTokens: 1_000, cachedInputTokens: 100, cacheWriteTokens: 100, outputTokens: 100 };
+  for (const [model, cost] of [['claude-opus-5-6', 5_720], ['claude-sonnet-5-6', 2_860], ['claude-fable-5-2', 11_420]]) {
+    const settlement = priceUsage(model, usage, at);
+    assert.equal(settlement.model, model);
+    assert.equal(settlement.settledCostMicros, cost);
+  }
+});
+
 test('selects the cheapest priced model and preserves provider order as fallback', () => {
   assert.equal(cheapestPricedModel(['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra']), 'gpt-5.6-luna');
   assert.equal(cheapestPricedModel(['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5']), 'claude-sonnet-5');

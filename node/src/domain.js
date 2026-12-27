@@ -11,7 +11,7 @@ const GPT_1050K_MODELS = new Set([
   'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'
 ]);
 const CLAUDE_1M_MODELS = new Set([
-  'claude-opus-5-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-5-5'
+  'claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5'
 ]);
 const DEEPSEEK_FLASH_1214 = 'deepseek-v4.1-flash-1214';
 export const COMPASS_DEEPSEEK_MODELS = Object.freeze(['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017', DEEPSEEK_FLASH_1214]);
@@ -25,7 +25,7 @@ export function compassDeepSeekModelIds(upstreams) {
 
 export const STATIC_MODEL_CATALOG = Object.freeze([
   ...OPENAI_MODEL_IDS,
-  'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5',
+  'claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-haiku-5-5',
   'glm-5.3-flash', 'kimi-k3', ...COMPASS_DEEPSEEK_MODELS
 ].map((id) => Object.freeze({
   id,

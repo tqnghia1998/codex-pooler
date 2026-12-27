@@ -81,7 +81,7 @@ test('caches live Codex models across listing routes while preserving the static
     const listed = (await response.json()).data;
     assert.deepEqual(listed.map((model) => model.id), [
       'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra-law', 'gpt-6-rosalind', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra',
-      'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5', 'glm-5.3-flash', 'kimi-k3',
+      'claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-haiku-5-5', 'glm-5.3-flash', 'kimi-k3',
       'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214',
       'gpt-new-live'
     ]);
@@ -91,7 +91,7 @@ test('caches live Codex models across listing routes while preserving the static
     }
     assert.equal(listed.find((model) => model.id === 'gpt-6-sol').context_window, 500_000);
     assert.equal(listed.find((model) => model.id === 'gpt-6-sol').max_output_tokens, 64_000);
-    for (const id of ['claude-opus-5-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'glm-5.3-flash', 'kimi-k3']) {
+    for (const id of ['claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'glm-5.3-flash', 'kimi-k3']) {
       assert.equal(listed.find((model) => model.id === id).context_window, 1_000_000);
     }
     for (const id of ['claude-opus-5-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'glm-5.3-flash']) {
