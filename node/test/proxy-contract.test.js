@@ -43,6 +43,7 @@ export const ELIXIR_PROXY_CONTRACT = Object.freeze([
   route('POST', '/backend-api/codex/responses/compact', 'bearer', 'native compact', 'verified'),
   route('POST', '/backend-api/codex/v1/responses/compact', 'bearer', 'native compact', 'verified'),
   route('POST', '/backend-api/codex/v1/chat/completions', 'bearer', 'native Chat compatibility', 'verified'),
+  route('POST', '/backend-api/codex/alpha/search', 'bearer', 'native standalone Codex web search', 'verified'),
   route('POST', '/backend-api/codex/images/generations', 'bearer', 'native image generation', 'verified'),
   route('POST', '/backend-api/codex/images/edits', 'bearer', 'native image edit', 'verified'),
   route('POST', '/backend-api/transcribe', 'bearer', 'native transcription', 'verified'),

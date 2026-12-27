@@ -397,6 +397,97 @@ test('returns authenticated OpenAI-shaped errors for explicit unsupported routes
   }
 });
 
+test('standalone Codex search scopes references and uses normal eligibility and accounting', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-search-'));
+  const { store, codexUpstream } = configuredStore(dir, { compass: true });
+  const fallback = store.create(codex({ email: 'fallback@example.com', accountId: 'fallback' }));
+  store.setCap(fallback.id, { capDollars: 100 });
+  store.setPriorityList([codexUpstream.id, fallback.id]);
+  store.createApiKey({ key: 'search-other-key' });
+  const calls = [];
+  const result = { output: 'search result', encrypted_output: 'opaque', results: [{ type: 'example' }], usage: { input_tokens: 12, output_tokens: 5 } };
+  const { server, base } = await start(store, async (url, options) => {
+    calls.push({ url: new URL(url).pathname, headers: options.headers, body: JSON.parse(options.body) });
+    return options.headers['chatgpt-account-id'] === 'acct-routes' && calls.at(-1).body.commands?.fail
+      ? new Response('{}', { status: 429, headers: { 'retry-after': '3600' } })
+      : Response.json(calls.at(-1).body.commands?.malformed ? { output: [], private: 'hidden' } : result);
+  });
+  t.after(async () => { await close(server); store.sqlite.close(); rmSync(dir, { recursive: true, force: true }); });
+  const path = '/backend-api/codex/alpha/search';
+  const payload = { id: 'synthetic-search-id', model: 'gpt-6.1-sol', input: [{ type: 'message', role: 'user', content: 'query' }], commands: { search_query: [{ q: 'synthetic' }] } };
+  const post = (body, headers = {}) => gatewayFetch(base, path, { method: 'POST', headers: { 'content-type': 'application/json', 'session-id': 'responses-session', 'x-codex-turn-state': 'private-state', ...headers }, body: JSON.stringify(body) });
+  assert.equal((await fetch(base + path, { method: 'POST', body: '{' })).status, 401);
+  assert.equal((await post(payload, { 'content-type': 'text/plain' })).status, 415);
+  const invalid = await post({ ...payload, previous_response_id: 'resp_not_a_search' });
+  assert.equal((await invalid.json()).error.code, 'unsupported_parameter');
+  assert.equal(calls.length, 0);
+
+  assert.deepEqual(await (await post(payload)).json(), result);
+  assert.equal(calls[0].url, path);
+  assert.match(calls[0].body.id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(calls[0].body, { ...payload, id: calls[0].body.id });
+  assert.equal(calls[0].headers['session-id'], undefined);
+  assert.equal(calls[0].headers['x-codex-turn-state'], undefined);
+  store.setPriorityList([fallback.id, codexUpstream.id]);
+  assert.deepEqual(await (await post({ ...payload, commands: { open: [{ ref_id: 'turn0search0' }] } })).json(), result);
+  assert.equal(calls[1].headers['chatgpt-account-id'], 'acct-routes');
+  assert.equal(calls[1].body.id, calls[0].body.id);
+  assert.equal((await post(payload, { authorization: 'Bearer search-other-key' })).status, 200);
+  assert.notEqual(calls[2].body.id, calls[0].body.id);
+  assert.deepEqual(await (await post({ ...payload, commands: { fail: {} } })).json(), result);
+  assert.equal(calls.at(-1).headers['chatgpt-account-id'], 'fallback');
+  const malformed = await post({ ...payload, commands: { malformed: true } });
+  assert.equal(malformed.status, 502);
+  assert.equal((await malformed.json()).error.code, 'invalid_upstream_response');
+  assert.equal(store.sessionUpstream('responses-session', 'default', store.authenticateApiKey(API_KEY).id), null);
+  const usage = await (await gatewayFetch(base, '/v1/usage')).json();
+  assert.equal(usage.request_count, 3);
+  assert.equal(usage.total_tokens, 51);
+  assert.ok(usage.total_cost_usd > 0);
+});
+
+test('validates native JSON image references before dispatch while preserving the native envelope', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-inline-image-'));
+  const { store } = configuredStore(dir);
+  const calls = [];
+  const base64Png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC';
+  const result = { data: [{ b64_json: base64Png }] };
+  let badResult = false;
+  const { server, base } = await start(store, async (url, options) => {
+    calls.push({ path: new URL(url).pathname, body: Buffer.from(options.body).toString() });
+    return Response.json(badResult ? { data: [{ url: 'https://example.com/not-downloaded' }] } : result);
+  });
+  t.after(async () => { await close(server); store.sqlite.close(); rmSync(dir, { recursive: true, force: true }); });
+  const path = '/backend-api/codex/images/edits';
+  const png = `data:image/png;base64,${base64Png}`;
+  const webp = Buffer.from('524946460e000000574542505650384c020000000001', 'hex').toString('base64');
+  const payload = { model: 'gpt-image-2', prompt: 'Edit these', images: [{ image_url: png }, { image_url: `data:image/webp;base64,${webp}` }] };
+  const post = (body, route = path) => gatewayFetch(base, route, { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify(body, null, 2) });
+  for (const invalid of [
+    { ...payload, images: [{ image_url: 'https://example.com/image.png' }] },
+    { ...payload, images: [{ image_url: png.replace('/png', '/jpeg') }] },
+    { ...payload, images: [{ file_id: 'file_abc' }] },
+    { ...payload, images: Array(17).fill(payload.images[0]) },
+    { ...payload, image: 'mixed' }, { ...payload, mask: null }
+  ]) {
+    assert.equal((await post(invalid)).status, 400);
+    assert.equal((await post(invalid, '/v1/images/edits')).status, 400);
+  }
+  assert.equal((await post({ ...payload, model: 'gpt-image-1' }, '/v1/images/edits')).status, 400);
+  assert.equal(calls.length, 0);
+  assert.equal((await post(payload)).status, 200);
+  assert.deepEqual(calls, [{ path, body: JSON.stringify(payload, null, 2) }]);
+  const edited = await post({ ...payload, user: 'not forwarded', output_format: 'png', response_format: 'b64_json' }, '/v1/images/edits');
+  assert.deepEqual(await edited.json(), result);
+  assert.equal(calls[1].path, path);
+  assert.deepEqual(JSON.parse(calls[1].body), { ...payload, output_format: 'png', n: 1 });
+  badResult = true;
+  const failed = await post(payload, '/v1/images/edits');
+  assert.equal(failed.status, 502);
+  assert.equal((await failed.json()).error.code, 'image_generation_failed');
+  assert.equal(calls.length, 3);
+});
+
 test('maps compact and native backend media routes while preserving request bytes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-raw-routes-'));
   const { store } = configuredStore(dir);

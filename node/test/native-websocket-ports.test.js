@@ -145,3 +145,38 @@ test('native frames queued during relocation receive a terminal or an explicit r
   assert.ok(f.messages.some(e => e.type === 'response.completed'));
   assert.equal(f.messages.filter(e => ['error', 'response.completed'].includes(e.type)).length, 2);
 });
+
+for (const change of ['provider close', 'credential rotation', 'account cap exhausted']) {
+  test(`native full-history final is admitted after compaction and ${change}`, { timeout: 5000 }, async t => {
+    const item = { type: 'compaction', encrypted_content: 'synthetic-compaction' };
+    const f = await fixture(t, (socket, payload) => {
+      if (payload.input.at(-1).type === 'compaction_trigger') {
+        socket.send(JSON.stringify({ type: 'response.output_item.done', item }));
+        socket.send(JSON.stringify({ type: 'response.completed', response: { id: 'resp_compact', output: [item] } }));
+        if (change === 'provider close') socket.close(1000);
+      } else {
+        socket.send(JSON.stringify({ type: 'response.completed', response: { id: 'resp_final', output: [], usage: { input_tokens: 8, output_tokens: 2 } } }));
+      }
+    });
+    const compact = f.waitFor(e => e.response?.id === 'resp_compact');
+    f.send({ ...history(), input: [{ type: 'compaction_trigger' }] });
+    await compact;
+    const original = f.selected[0];
+    if (change === 'credential rotation') {
+      f.store.persistCredentials(original, { ...f.store.credentials(original), accessToken: 'rotated-synthetic' });
+      f.store.setPriorityList([original, ...f.upstreams.map(({ id }) => id).filter(id => id !== original)]);
+    }
+    if (change === 'account cap exhausted') f.store.setCap(original, { capDollars: 0 });
+
+    const final = history(item);
+    const completed = f.waitFor(e => e.response?.id === 'resp_final' || e.type === 'error');
+    f.send(final);
+    assert.equal((await completed).type, 'response.completed');
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.requests[1].connection, 2);
+    assert.deepEqual(f.requests[1].payload.input, final.input);
+    if (change === 'credential rotation') assert.equal(f.selected[1], original);
+    if (change === 'account cap exhausted') assert.notEqual(f.selected[1], original);
+    assert.equal(f.store.gatewayUsage('default', f.store.authenticateApiKey('ports-key').id).total_tokens, 10);
+  });
+}

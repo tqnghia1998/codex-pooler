@@ -2,7 +2,7 @@ import { HttpError } from './http-ingress.js';
 import { PacingError } from './upstream-pacer.js';
 
 export function errorEnvelope(error) {
-  if (error instanceof HttpError) return { status: error.statusCode, body: openaiError(error.type, error.code, error.message) };
+  if (error instanceof HttpError) return { status: error.statusCode, body: openaiError(error.type, error.code, error.message, error.param) };
   if (error instanceof PacingError && ['queue_full', 'queue_expired', 'would_wait'].includes(error.code)) return pacingUnavailable(error);
   if (error instanceof PacingError && error.code === 'account_removed') {
     return { status: 503, body: openaiError('server_error', 'no_eligible_backend', 'No eligible upstream is available') };

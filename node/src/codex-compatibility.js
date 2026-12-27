@@ -11,6 +11,7 @@ const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 1_000;
 const MAX_INPUT_ITEM_ID_LENGTH = 64;
 const PROMPT_CACHE_SESSION_NAMESPACE = Buffer.from('0aac30b0031152bd8fb7258f9c6f0278', 'hex');
 const CONTINUITY_ALIAS_SESSION_NAMESPACE = Buffer.from('60a80f243dd35aebbe7726ea7c41d36f', 'hex');
+const SEARCH_SESSION_NAMESPACE = Buffer.from('d77aa4e000f45390ab93250fe87a8f32', 'hex');
 const PROMPT_CACHE_KEY_MAX_BYTES = 512;
 const ID_PREFIXES = {
   message: 'msg',
@@ -26,6 +27,10 @@ export function promptCacheSessionId(scope = {}, key) {
 
 export function continuityAliasSessionId(scope = {}, key) {
   return scopedSessionId(CONTINUITY_ALIAS_SESSION_NAMESPACE, scope, key);
+}
+
+export function standaloneSearchSessionId(scope, key) {
+  return scopedSessionId(SEARCH_SESSION_NAMESPACE, scope, key);
 }
 
 function scopedSessionId(namespace, { scopeId, apiKeyId }, key) {

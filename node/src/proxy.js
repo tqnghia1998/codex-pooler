@@ -1,5 +1,7 @@
 import { beginNativeHttpRequest } from './native-http-fence.js';
 import { terminalRuntimeAuthDenial } from './runtime-auth.js';
+import { CODEX_SEARCH_PATH, prepareCodexSearch, validCodexSearchResult } from './codex-search.js';
+import { NATIVE_IMAGE_EDITS_PATH, isImageEditJson, validateNativeImageEdit } from './native-image-edits.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { writeChunk } from './http-stream.js';
 import { createSseUsageObserver } from './sse-usage-observer.js';
@@ -72,6 +74,7 @@ export const PROXY_ENDPOINTS = new Set([
   '/backend-api/codex/responses/compact',
   '/backend-api/codex/v1/responses/compact',
   '/backend-api/codex/v1/chat/completions',
+  CODEX_SEARCH_PATH,
   '/v1/messages/count_tokens'
 ]);
 const COLLECTED_USAGE = Symbol('collected usage');
@@ -180,10 +183,20 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
     sendJson(res, 401, { error: { type: 'authentication_error', message: 'Invalid API key' } }, { 'www-authenticate': 'Bearer' });
     return;
   }
-  const sessionId = sessionAffinity(req);
   const authScopeId = requestScopeId(req);
   const accounting = requestAccounting(req);
   const modelCatalog = modelCatalogForStore(store);
+  const standaloneSearch = path === CODEX_SEARCH_PATH;
+  if (standaloneSearch) {
+    const auth = req.proxyAuth;
+    payload = prepareCodexSearch(payload, {
+      scopeId: authScopeId,
+      apiKeyId: auth?.kind === 'personal_share' ? auth.personalKeyId : auth?.shareSessionId || auth?.id || 'local'
+    });
+    // This prefix cannot occur in a client HTTP affinity header.
+    req.codexSearchAffinity = `\x01codex-search:${payload.id}`;
+  }
+  const sessionId = sessionAffinity(req);
   if (sessionId.length > MAX_SESSION_ID_LENGTH) {
     sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_session_id', message: `x-codex-session-id must be at most ${MAX_SESSION_ID_LENGTH} characters`, param: 'x-codex-session-id' } });
     return;
@@ -272,7 +285,7 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
     } });
     return;
   }
-  const lifecycle = accounting.apiKeyId && (path === '/v1/responses' || path === '/v1/chat/completions')
+  const lifecycle = accounting.apiKeyId && (path === '/v1/responses' || path === '/v1/chat/completions' || standaloneSearch)
     ? store.reserveGatewayRequest({ scopeId: authScopeId, apiKeyId: accounting.apiKeyId, endpoint: path, model, transport: payload?.stream === true ? 'http_sse' : 'http_json' })
     : null;
   if (!candidates.length) {
@@ -378,6 +391,27 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
       throw error;
     }
   };
+  if (standaloneSearch) {
+    const result = await collectBody(async () => parseJson(await readResponseBytes(response, 16 * 1024 * 1024, upstreamDeadlines)));
+    if (!validCodexSearchResult(result) || isEventStream(response)) {
+      if (admission) store.settleUpstreamAttempt(upstream.id, admission, { class: 'transient', retryable: true });
+      settleFailedAttempt(req, store, upstream, attemptId, startedAt, result, payload, 'invalid_upstream_response');
+      finalizeGatewayFailure(store, lifecycle, attemptId, { errorCode: 'invalid_upstream_response', responseStatusCode: 502 });
+      return sendJson(res, 502, { error: { type: 'server_error', code: 'invalid_upstream_response', message: 'Upstream returned an invalid standalone search result', param: null } });
+    }
+    if (admission) store.settleUpstreamAttempt(upstream.id, admission, { class: 'success', retryable: false });
+    settleUsage(store, upstream, attemptId, startedAt, result, payload, accounting, lifecycle, response.status);
+    try {
+      if (req.proxyAuth?.kind === 'personal_share') {
+        selectPersonalShareSession(req, upstream.id, { affinityId: req.codexSearchAffinity, allowReselect: true });
+      } else {
+        store.pinSession(req.codexSearchAffinity, upstream.id, authScopeId, accounting.apiKeyId);
+      }
+    } catch {
+      // Affinity must not replace a completed provider response.
+    }
+    return sendJson(res, response.status, result);
+  }
   if (compactionBridge || v2Compaction && isEventStream(response)) {
     const compactResult = await collectBody(async () => v2Compaction && isEventStream(response)
       ? collectV2CompactionResponse(response, upstreamDeadlines)
@@ -859,14 +893,14 @@ function chooseUpstreams(store, req, path, payload, originalPath = path, modelCa
 
 function chooseUpstreamPlan(store, req, path, payload, originalPath = path, modelCatalog = modelCatalogForStore(store)) {
   const scopeId = requestScopeId(req);
-  const sessionId = sessionAffinity(req);
+  const sessionId = path === CODEX_SEARCH_PATH ? req.codexSearchAffinity : sessionAffinity(req);
   const apiKeyId = requestAccounting(req).apiKeyId;
   const personalKey = req.proxyAuth?.kind === 'personal_share';
   const personalSessions = personalShareSessions(req, { sessionId, responseId: originalPath === '/v1/responses' ? payload?.previous_response_id : '' });
   if (personalKey) req.personalShareSessions = personalSessions;
   const sharedUpstreamId = req.proxyAuth?.kind === 'share_session' ? req.proxyAuth.upstreamId : '';
   const pinnedId = sharedUpstreamId || (personalKey ? '' : store.sessionUpstream(sessionId, scopeId, apiKeyId));
-  const rotationUpstreamId = personalKey ? null : store.sessionRotationUpstream(sessionId, scopeId, apiKeyId);
+  const rotationUpstreamId = personalKey || path === CODEX_SEARCH_PATH ? null : store.sessionRotationUpstream(sessionId, scopeId, apiKeyId);
   const headerRequestedId = header(req, 'x-upstream-id');
   const requestedId = sharedUpstreamId || headerRequestedId;
   const requestedType = header(req, 'x-upstream-type');
@@ -972,7 +1006,7 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
   let terminalFailure = null;
   let codexHostBlocked = false;
   const claudeFirst = isAutomaticClaudeRoute(req, sourcePath);
-  const enforceSpendingCap = CLAUDE_MESSAGES_PATHS.has(sourcePath)
+  const enforceSpendingCap = (CLAUDE_MESSAGES_PATHS.has(sourcePath) || path === CODEX_SEARCH_PATH)
     && !isShareCredential(req.proxyAuth) && !allowUnavailableCandidate;
   const attemptsByPhase = new Map();
   for (const { candidate, last } of gatewayCandidateAttempts(candidates, claudeConfig, { claudeFirst })) {
@@ -1132,7 +1166,7 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
       }
       let inspectedSse = null;
       for (let retries = 0; retries < COMPATIBILITY_RETRY_LIMIT; retries += 1) {
-        if (response.ok && isEventStream(response)) {
+        if (response.ok && path !== CODEX_SEARCH_PATH && isEventStream(response)) {
           inspectedSse = await inspectInitialSseEvent(response, upstreamDeadlines, () => diagnostics.firstSseEvent(attemptId), {
             native: upstream.type === 'codex' && path.startsWith('/backend-api/codex/'),
             bootstrap: codexOptions.streamBootstrapBuffering && upstream.type === 'codex' && path === '/v1/responses' && payload?.stream === true,
@@ -1170,7 +1204,7 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
         persistResponseCookies(response, upstream, credentials, store);
         inspectedSse = null;
       }
-      if (response.ok && isEventStream(response)) {
+      if (response.ok && path !== CODEX_SEARCH_PATH && isEventStream(response)) {
         const inspected = inspectedSse || await inspectInitialSseEvent(response, upstreamDeadlines, () => diagnostics.firstSseEvent(attemptId), {
           native: upstream.type === 'codex' && path.startsWith('/backend-api/codex/'),
           bootstrap: codexOptions.streamBootstrapBuffering && upstream.type === 'codex' && path === '/v1/responses' && payload?.stream === true,
@@ -1620,7 +1654,7 @@ function buildRequest(upstream, sourcePath, payload, req, credentials, originalP
   }
   if (!direct) Object.assign(
     headers,
-    codexProtocolHeaders(req, { inheritClient: isBackendMetadataRoute(originalPath) }),
+    codexProtocolHeaders(req, { inheritClient: originalPath === CODEX_SEARCH_PATH || isBackendMetadataRoute(originalPath) }),
     codexCookieHeaders(credentials),
     upstream.accountId ? { 'chatgpt-account-id': upstream.accountId } : {}
   );
@@ -1674,6 +1708,9 @@ export function projectProxyRequest({
   req = null,
   codexOptions = codexGatewayOptions()
 }) {
+  if (upstreamType === 'codex' && sourcePath === CODEX_SEARCH_PATH) {
+    return { targetPath: CODEX_SEARCH_PATH, body: payload, codexMultiAgentOptimized: false };
+  }
   const direct = ['compass', 'claude'].includes(upstreamType);
   const publicCompaction = sourcePath === '/v1/responses/compact' && originalPath === '/v1/responses';
   const targetPath = direct
@@ -2807,6 +2844,7 @@ function validResponseControlValue(value, presence = false) {
 }
 
 function sessionAffinity(req) {
+  if (req.codexSearchAffinity) return '';
   return SESSION_HEADERS.map((name) => header(req, name)).find(Boolean) || '';
 }
 
@@ -2883,7 +2921,7 @@ export function isAdditionalGatewayRoute(method, path) {
     '/backend-api/files'
   ].includes(path) || method === 'POST' && /^\/backend-api\/files\/[^/]+\/uploaded$/.test(path) || method === 'POST' && [
     '/backend-api/codex/images/generations',
-    '/backend-api/codex/images/edits'
+    NATIVE_IMAGE_EDITS_PATH
   ].includes(path);
 }
 
@@ -2892,6 +2930,7 @@ export async function proxyRawRequest({ req, res, path, body, store, apiKey = pr
     sendJson(res, 401, { error: { type: 'authentication_error', message: 'Invalid API key' } }, { 'www-authenticate': 'Bearer' });
     return;
   }
+  if (path === NATIVE_IMAGE_EDITS_PATH && isImageEditJson(header(req, 'content-type'))) validateNativeImageEdit(parseJson(body));
   const upstream = chooseRawUpstream(store, req);
   if (!upstream) return sendRoutingError(res, store, req, 'No eligible Codex upstream is available');
   const scope = { model: '', routeClass: 'raw_native', ignoreQuotaCooldown: Boolean(req.ignoreQuotaCooldown) };
@@ -3425,6 +3464,8 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
   let nativeMetadataSent = false;
   let nativeMultiAgentOptimized = false;
   let nativeQuotaUpstreamId = null;
+  let nativeCompactionDelivered = false;
+  let nativeAfterCompactionClose = false;
   let retriedTurn = false;
   let publicCompatibilityRetries = 0;
   let activeFrame;
@@ -3471,7 +3512,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
   let receiveBytes = 0;
   let receiveCount = 0;
   const socketPacingAborts = new WeakMap();
-  const socketCredentialEpochs = new WeakMap();
+  const socketEpochs = new WeakMap();
   const clearIdle = () => { if (idleTimer) clearTimeout(idleTimer); idleTimer = null; };
   const clearKeepAlive = () => { if (keepAliveTimer) clearInterval(keepAliveTimer); keepAliveTimer = null; };
   const settlePublicAdmission = (outcome) => {
@@ -3551,6 +3592,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
   };
   const framePacingModel = (frame) => {
     if (!frame || frame.isBinary) return '';
+    if (frame.nativePayload) return frame.nativePayload.type === 'response.create' ? frame.nativePayload.model || '' : '';
     try {
       const payload = JSON.parse(frame.data.toString());
       return payload?.type === 'response.create' && typeof payload.model === 'string' ? payload.model : '';
@@ -3558,16 +3600,37 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
       return '';
     }
   };
+  const queueNativeFrame = (frame) => {
+    if (pendingBytes + frame.data.byteLength > codexOptions.websocketPendingBytes) {
+      closeBoth(1009, 'Pending websocket data exceeded limit');
+      return false;
+    }
+    pending.push(frame);
+    pendingBytes += frame.data.byteLength;
+    return true;
+  };
   const sendFrame = (socket, frame, candidate) => {
     const attemptId = publicResponses ? publicAttempt?.id : null;
     const task = async () => {
+      if (!publicResponses && nativeAfterCompactionClose && client.readyState === WebSocket.OPEN) {
+        const payload = frame.nativePayload;
+        if (!portableNativeHistory(payload) || nativeRecoveryUpstream(store, nativeTurnIdentity(store, req, payload))) {
+          return publicWebSocketFailure(client, 'upstream_unavailable', 'Send a new unanchored turn with full history after compaction', 0, null, null, 409);
+        }
+        const eligible = chooseUpstreams(store, req, '/backend-api/codex/responses', payload, '/backend-api/codex/responses', modelCatalog);
+        const next = eligible.find((entry) => selectPersonalShareSession(req, entry.id, { affinityId: sessionId, allowReselect: true }));
+        if (!next) return publicWebSocketFailure(client, 'upstream_unavailable', 'No eligible Codex upstream is available', 0, null, null, 503);
+        if (!queueNativeFrame(frame)) return;
+        nativeAfterCompactionClose = false;
+        clearIdle();
+        await reconnectNative(next);
+        return;
+      }
       if (!publicResponses && socket !== targetSocket && frame.nativePayload && client.readyState === WebSocket.OPEN) {
         // Frames queued on the former socket must still receive admission or
         // an explicit refusal after relocation; never silently drop them.
         if (targetSocket?.readyState !== WebSocket.OPEN) {
-          pending.push(frame);
-          pendingBytes += frame.data.byteLength;
-          if (pendingBytes > codexOptions.websocketPendingBytes) closeBoth(1009, 'Pending websocket data exceeded limit');
+          queueNativeFrame(frame);
           return;
         }
         socket = targetSocket;
@@ -3599,22 +3662,20 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
         if (!recoveryId && !nativeLane.current && !nativeLane.accepted && !nativeLane.pending.size
           && portableNativeHistory(frame.nativePayload)) {
           const eligible = chooseUpstreams(store, req, '/backend-api/codex/responses', frame.nativePayload, '/backend-api/codex/responses', modelCatalog);
-          if (nativeQuotaUpstreamId === candidate.id || !eligible.some(({ id }) => id === candidate.id)) {
-            const fallback = eligible.find((entry) => entry.id !== candidate.id
+          const latest = nativeCompactionDelivered ? store.get(candidate.id, scopeId) : null;
+          const socketEpoch = socketEpochs.get(socket);
+          const staleCompactionSocket = latest && (latest.credentialEpoch !== socketEpoch?.credential
+            || latest.nativeRecoveryEpoch !== socketEpoch?.recovery);
+          const currentEligible = nativeQuotaUpstreamId !== candidate.id && eligible.some(({ id }) => id === candidate.id);
+          if (!currentEligible || staleCompactionSocket) {
+            const fallback = eligible.find((entry) => (entry.id !== candidate.id || currentEligible && staleCompactionSocket)
               && selectPersonalShareSession(req, entry.id, { affinityId: sessionId, allowReselect: true }));
             if (fallback) {
+              if (!queueNativeFrame(frame)) return;
               settleNativeAdmission({ class: 'neutral', retryable: false });
               settleNativeConnectionAdmission({ class: 'neutral', retryable: false });
               retireUpstreamSocket(socket);
-              upstream = store.get(fallback.id, scopeId);
-              credentials = store.credentials(upstream.id);
-              await ensureProviderCredentials(upstream, credentials, { fetchImpl,
-                saveCredentials: (updated, expiresAt) => store.persistCredentials(upstream.id, updated, expiresAt) });
-              pending.push(frame);
-              pendingBytes += frame.data.byteLength;
-              nativeResponseControls = {};
-              nativeMetadataSent = false;
-              await connect(false, upstream, credentials);
+              await reconnectNative(fallback);
               return;
             }
           }
@@ -3639,7 +3700,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
       }
       if (!publicResponses && frame.nativePayload) {
         try {
-          nativeLane.dispatch(frame.nativePayload, { ...candidate, nativeRecoveryEpoch: socketCredentialEpochs.get(socket) });
+          nativeLane.dispatch(frame.nativePayload, { ...candidate, nativeRecoveryEpoch: socketEpochs.get(socket)?.recovery });
         } catch (error) {
           const code = error instanceof HttpError ? error.code : 'upstream_dispatch_failed';
           const message = error instanceof HttpError ? error.message : 'Native upstream dispatch failed';
@@ -3647,6 +3708,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
           return;
         }
       }
+      if (!publicResponses && frame.nativePayload?.type === 'response.create') nativeCompactionDelivered = false;
       if (!publicResponses) await store.flushDurability();
       socket.send(frame.data, { binary: frame.isBinary });
     };
@@ -3781,6 +3843,17 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
     nativeLane?.close();
     if (client.readyState === WebSocket.OPEN) client.close(code, reason);
     if (targetSocket?.readyState === WebSocket.OPEN || targetSocket?.readyState === WebSocket.CONNECTING) targetSocket.close(code, reason);
+  };
+  const reconnectNative = async (candidate) => {
+    nativeLane.predecessor = null;
+    upstream = store.get(candidate.id, scopeId);
+    credentials = store.credentials(upstream.id);
+    await ensureProviderCredentials(upstream, credentials, { fetchImpl,
+      saveCredentials: (updated, expiresAt) => store.persistCredentials(candidate.id, updated, expiresAt) });
+    upstream = store.get(candidate.id, scopeId);
+    nativeResponseControls = {};
+    nativeMetadataSent = false;
+    await connect(false, upstream, credentials);
   };
   client.on('message', (data, isBinary) => {
     if (client.readyState !== WebSocket.OPEN || nativeSizeRecoveryStopping) return;
@@ -3935,7 +4008,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
       if (!admission) return client.close(1013, 'No eligible Codex upstream is available');
       nativeAdmission = { upstreamId: upstream.id, admission };
     }
-    if (targetSocket?.readyState === WebSocket.OPEN) {
+    if (targetSocket?.readyState === WebSocket.OPEN || nativeAfterCompactionClose) {
       const frame = { data, isBinary, nativePayload: nativePayloadForRecovery };
       void sendFrame(targetSocket, frame, upstream).catch(handleFramePacingFailure);
     } else {
@@ -4249,7 +4322,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
     let hostLease = hostAdmission.lease;
     const socketPacingAbort = new AbortController();
     socketPacingAborts.set(socket, socketPacingAbort);
-    socketCredentialEpochs.set(socket, connectionUpstream.nativeRecoveryEpoch);
+    socketEpochs.set(socket, { credential: connectionUpstream.credentialEpoch, recovery: connectionUpstream.nativeRecoveryEpoch });
     const settleHostResponse = () => {
       if (!hostLease) return;
       codexHostHealth.settleResponse(hostLease);
@@ -4342,6 +4415,11 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
         try { nativeFrame = JSON.parse(data.toString()); } catch {}
       }
       const nativeTurn = nativeLane.event(nativeFrame, connectionUpstream);
+      const compactionItem = (item) => ['compaction', 'compaction_summary'].includes(item?.type)
+        && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0;
+      if (nativeTurn && (nativeFrame?.type === 'response.output_item.done' && compactionItem(nativeFrame.item)
+        || nativeFrame?.type === 'response.completed' && Array.isArray(nativeFrame.response?.output)
+          && nativeFrame.response.output.some(compactionItem))) nativeTurn.compaction = true;
       if (nativeFrame && ['error', 'response.failed', 'response.completed', 'response.incomplete'].includes(nativeFrame.type)) {
         const outcome = classifyNativeWebSocketEvent(nativeFrame);
         if (outcome.class === 'quota') nativeQuotaUpstreamId = connectionUpstream.id;
@@ -4373,6 +4451,7 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
           if (client.readyState !== WebSocket.OPEN) return reject(new Error('Downstream closed'));
           client.send(sanitized, { binary: isBinary }, (error) => error ? reject(error) : resolve());
         }));
+        if (nativeFrame?.type === 'response.completed' && nativeTurn?.success && nativeTurn.compaction) nativeCompactionDelivered = true;
       }
     };
     socket.on('message', (data, isBinary) => {
@@ -4487,6 +4566,19 @@ async function relayWebSocket(client, req, store, fetchImpl, websocketUrl, codex
       settleNativeAdmission(outcome);
       // Drain already received terminals before interrupting the last turn.
       receiveChain = receiveChain.then(() => {
+        if (socket !== targetSocket || client.readyState !== WebSocket.OPEN) return;
+        if (code !== 1009 && nativeCompactionDelivered && !nativeLane.current && !nativeLane.accepted && !nativeLane.pending.size) {
+          targetSocket = undefined;
+          targetUpstreamId = null;
+          nativeAfterCompactionClose = true;
+          clearIdle();
+          idleTimer = setTimeout(() => closeBoth(1001, 'WebSocket idle after compaction'), codexOptions.websocketIdleMs);
+          idleTimer.unref?.();
+          const frames = pending.splice(0);
+          pendingBytes = 0;
+          for (const frame of frames) void sendFrame(socket, frame, connectionUpstream).catch(handleFramePacingFailure);
+          return;
+        }
         nativeLane.close('upstream_websocket_interrupted', outcome);
         if (client.readyState === WebSocket.OPEN) client.close(code === 1005 || code === 1006 ? 1011 : code, reason);
       }).catch(() => closeBoth(1011, 'Native upstream dispatch failed'));

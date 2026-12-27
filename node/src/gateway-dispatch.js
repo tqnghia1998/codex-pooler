@@ -1,5 +1,6 @@
 import { handleCompatibilityRequest, isCompatibilityRoute, isUnsupportedV1Route } from './compatibility.js';
-import { readJsonObjectBody, readRequestBody } from './http-ingress.js';
+import { HttpError, readJsonObjectBody, readRequestBody } from './http-ingress.js';
+import { CODEX_SEARCH_PATH } from './codex-search.js';
 import {
   PROXY_ENDPOINTS,
   WEBSOCKET_ENDPOINTS,
@@ -68,6 +69,9 @@ export async function dispatchGatewayRequest({
     return;
   }
   if (kind === 'proxy') {
+    if (url.pathname === CODEX_SEARCH_PATH && !/^application\/json\s*(?:;|$)/i.test(req.headers['content-type'] || '')) {
+      throw new HttpError(415, 'unsupported_media_type', 'Standalone search requires application/json');
+    }
     await proxyRequest({
       req,
       res,

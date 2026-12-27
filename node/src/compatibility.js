@@ -17,6 +17,7 @@ import { classifyHttpResponse, classifySseEvent, classifyTransportError } from '
 import { codexHostHealthForStore, withCodexHostHealth } from './codex-host-health.js';
 import { PacingError, upstreamPacerForStore } from './upstream-pacer.js';
 import { isEncodedImage } from './image-result.js';
+import { IMAGE_EDIT_UPLOAD_LIMIT, NATIVE_IMAGE_EDITS_PATH, isImageEditJson, validateNativeImageEdit } from './native-image-edits.js';
 import {
   isShareCredential,
   personalShareSessions,
@@ -27,7 +28,8 @@ import {
 
 const IMAGE_MODELS = new Set([...Object.keys(IMAGE_PRICING), 'gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini', 'gpt-image-2', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare-2026-09-08', 'gpt-image-2.5-sunburst-2026-09-08']);
 const EXTENDED_IMAGE_MODELS = new Set([...Object.keys(IMAGE_PRICING), 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare-2026-09-08', 'gpt-image-2.5-sunburst-2026-09-08']);
-const IMAGE_EDIT_UPLOAD_LIMIT = 50 * 1024 * 1024;
+const INLINE_IMAGE_MODELS = new Set(['gpt-image-2', ...Object.keys(IMAGE_PRICING)]);
+const INLINE_EDIT_FIELDS = new Set(['model', 'prompt', 'background', 'quality', 'size', 'output_format', 'n', 'images', 'user', 'response_format']);
 const FILE_PURPOSES = new Set(['user_data', 'assistants', 'vision', 'batch', 'fine-tune']);
 const UPLOAD_HOST_SUFFIXES = ['.oaiusercontent.com', '.blob.core.windows.net'];
 const IMAGE_ENUMS = {
@@ -174,6 +176,9 @@ async function transcribe({ req, res, body, store, fetchImpl, upstreamDeadlines,
 
 async function image({ req, res, path, body, store, fetchImpl, upstreamDeadlines, modelCatalog, codexHostHealth }) {
   const edit = path.endsWith('/edits');
+  if (edit && isImageEditJson(req.headers['content-type'])) {
+    return inlineImageEdit({ req, res, payload: jsonBody(body), store, fetchImpl, upstreamDeadlines, codexHostHealth });
+  }
   let payload;
   let images = [];
   let mask;
@@ -248,6 +253,39 @@ async function image({ req, res, path, body, store, fetchImpl, upstreamDeadlines
   if (result.error) return sendError(res, result.error.status, result.error.code, result.error.message, result.error.param);
   pinCompatibilitySession(provider);
   sendJson(res, 200, result.body);
+}
+
+async function inlineImageEdit({ req, res, payload, store, fetchImpl, upstreamDeadlines, codexHostHealth }) {
+  if (!INLINE_IMAGE_MODELS.has(payload.model)) return sendError(res, 400, 'unsupported_parameter', 'Inline references require a native image model', 'images');
+  const unsupported = Object.keys(payload).find((field) => !INLINE_EDIT_FIELDS.has(field));
+  if (unsupported) return sendError(res, 400, 'unsupported_parameter', 'Unsupported inline image edit parameter', unsupported);
+  const { images, output_format: outputFormat, response_format: responseFormat, user, ...fields } = payload;
+  if (outputFormat !== undefined && outputFormat !== 'png') return invalid(res, 'output_format is not supported', 'output_format');
+  if (responseFormat !== undefined && responseFormat !== 'b64_json') return invalid(res, 'response_format is not supported', 'response_format');
+  const error = validateImage(fields, true);
+  if (error) return invalid(res, error.message, error.param);
+  validateNativeImageEdit(payload);
+  const provider = await codexContext(store, req, res, fetchImpl, upstreamDeadlines, { codexHostHealth });
+  if (!provider) return noCodex(res);
+  const response = await codexFetch(provider, NATIVE_IMAGE_EDITS_PATH, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...fields, ...(outputFormat ? { output_format: outputFormat } : {}), images, n: 1 })
+  }, { deferSettlement: true, pacingModel: payload.model });
+  let result;
+  try { result = await responseJson(response, upstreamDeadlines); }
+  catch (error) {
+    settleCodexFetch(provider, response, classifyTransportError(error));
+    throw error;
+  }
+  const valid = response.ok && !result?.error && Array.isArray(result?.data) && result.data.length > 0
+    && result.data.every((item) => isEncodedImage(item?.b64_json));
+  settleCodexFetch(provider, response, valid ? { class: 'success', retryable: false }
+    : response.ok ? { class: 'transient', retryable: true } : classifyHttpResponse(response, result));
+  if (valid || extractCost(result) !== undefined) settleCost(store, provider.upstream, result, req, valid ? null : 'image_generation_failed');
+  if (!response.ok) return sendFailure(res, retryAfterHeader(response));
+  if (!valid) return sendError(res, 502, 'image_generation_failed', 'Upstream image response contained invalid image data');
+  pinCompatibilitySession(provider);
+  return sendJson(res, 200, result, responseHeaders(response));
 }
 
 function validateImage(payload, edit) {

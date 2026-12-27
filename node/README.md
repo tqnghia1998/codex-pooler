@@ -483,6 +483,7 @@ POST   /backend-api/codex/v1/responses
 POST   /backend-api/codex/v1/chat/completions
 POST   /backend-api/codex/responses/compact
 POST   /backend-api/codex/v1/responses/compact
+POST   /backend-api/codex/alpha/search
 GET    /backend-api/codex/models
 GET    /backend-api/codex/v1/models
 POST   /backend-api/transcribe
@@ -514,6 +515,14 @@ against an unqualified decoder. Static rows without the required native
 fields are omitted for checked clients, allowing their bundled fallback.
 Catalog GET ETags and native HTTP/WebSocket `x-models-etag` values hash the
 same served representation and remain scoped to authorized share accounts.
+
+Codex standalone web search uses `POST /backend-api/codex/alpha/search` with
+JSON containing a search `id` and `model`. Search references are scoped to the
+API key and scope, prefer the last eligible account, and do not share affinity
+with Responses. Normal model, quota, and spending checks apply. The gateway
+returns the provider's `output`, optional `results` and `encrypted_output`, and
+settles any reported usage separately. If a reference is lost after account
+failover, run the search again. There is no `/v1` search alias.
 
 When accounts advertise different metadata for the same model, fresh successful
 discovery takes precedence over expired or failed-refresh caches. Token limits
@@ -547,6 +556,12 @@ normally; fixed share-session keys stay pinned, while personal keys can select
 another authorized grant. Already received output is never automatically
 replayed. Frames queued during a reconnect still receive normal admission or
 an explicit refusal.
+
+After a native WebSocket delivers a successful compaction, the next unanchored
+full-history turn can use a fresh upstream socket if the old socket closes or
+its credentials change. The turn gets a new admission under the usual routing
+and share rules. Anchored turns and durable replay claims keep their existing
+ownership restrictions.
 
 Codex file, audio, and image requests retain downstream cancellation through provider body consumption. Disconnects release their share reservations without penalizing provider health; already reported usage still settles. Authentication retries collect at most 1 MiB for at most one second and dispose of the rejected response before credential refresh, including raw HTTP and WebSocket compaction. A rejection with measured usage is settled without replay.
 
@@ -621,9 +636,17 @@ The priority list is empty by default; upstreams added to it (dashboard **Set pr
 
 Codex `response.incomplete` terminals reporting exhausted credit or organization/project spend limits are failures, not successful truncations. The affected account enters quota cooldown; a pre-output HTTP turn can fail over, while already visible output is not replayed. Failed or interrupted turns retain complete measured usage received before failure without becoming successful requests. Missing measured usage is not inferred from an estimate.
 
-Public file creation validates and forwards provider `upload_headers` to storage, allowing provider content/storage headers to override defaults while rejecting identity, hop-by-hop, framing and case-duplicate headers. It performs the Codex create → upload → finalize protocol and stores only file metadata locally; file content and signed URLs are not persisted. Stored upstream credentials that cannot be decrypted return `503 upstream_credential_unavailable` rather than an upstream failure. Audio requests normalize OpenAI multipart fields for Codex transcription; `response_format=text` returns `text/plain`, while JSON remains the default and subtitle/verbose formats are unsupported. Public image edits refuse image and mask uploads totalling more than 50 MiB with `413 request_too_large` before any upstream is selected. Image results must contain structurally valid base64 PNG, JPEG, or WebP data. Missing or malformed final results fail atomically with `502 image_generation_failed`; result URLs are never downloaded. Measured upstream usage is retained on failure without session affinity or successful share accounting. Public image requests translate through the Responses image-generation tool and automatically select an image-capable Codex host model. The proxy binds to `127.0.0.1`. The API key is a single shared key, not a Pool or per-user key system.
+Public file creation validates and forwards provider `upload_headers` to storage, allowing provider content/storage headers to override defaults while rejecting identity, hop-by-hop, framing and case-duplicate headers. It performs the Codex create → upload → finalize protocol and stores only file metadata locally; file content and signed URLs are not persisted. Stored upstream credentials that cannot be decrypted return `503 upstream_credential_unavailable` rather than an upstream failure. Audio requests normalize OpenAI multipart fields for Codex transcription; `response_format=text` returns `text/plain`, while JSON remains the default and subtitle/verbose formats are unsupported. Public image edits refuse image and mask uploads totalling more than 50 MiB with `413 request_too_large` before any upstream is selected. Image results must contain structurally valid base64 PNG, JPEG, or WebP data. Missing or malformed final results fail atomically with `502 image_generation_failed`; result URLs are never downloaded. Measured upstream usage is retained on failure without session affinity or successful share accounting. Public image generation and multipart edits translate through the Responses image-generation tool and automatically select an image-capable Codex host model. The proxy binds to `127.0.0.1`. The API key is a single shared key, not a Pool or per-user key system.
 
 Backend Responses requests with `stream: true` may end their input with a `compaction_trigger`. The Node gateway validates that trigger, projects the compact-compatible request fields, dispatches to `/backend-api/codex/responses/compact` on the selected Codex account, and returns the encrypted compaction item as Responses SSE. Codex V2 compaction requests (`responses_compaction_v2` turn metadata) collect streamed compact results, including an unframed final event, and reject malformed or post-terminal material. A complete `insufficient_quota` failure returns a sanitized HTTP 429 and cools the selected account; poisoned streams remain `502 invalid_compaction_response`. Public `/v1/responses` HTTP and WebSocket turns also accept exactly one terminal trigger after visible input; they dispatch the compact projection through the ordinary backend Responses endpoint and adapt the result to public JSON, SSE, or WebSocket events. The direct public `POST /v1/responses/compact` route remains intentionally unsupported.
+
+Native `/backend-api/codex/images/edits` accepts JSON with `prompt` and 1 to 16
+ordered `images` entries of the form `{ "image_url": "data:..." }`. Public
+`/v1/images/edits` supports the same JSON form for `gpt-image-2`,
+`gpt-image-2.6-flare`, and `gpt-image-2.6-sunburst` and uses Codex's native image
+endpoint for those requests. The PNG, JPEG, or WebP references must total at
+most 50 MiB decoded. Remote URLs, file IDs, masks, and mixed image fields in
+this JSON form are rejected before upstream dispatch. Multipart behavior is unchanged.
 
 The reviewed catalog includes `gpt-6.1-terra`, `gpt-6-astra-law`, and
 `gpt-6-rosalind`. Specialist models publish standard-tier prices only; context

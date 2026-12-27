@@ -2752,6 +2752,45 @@ test('converts split UTF-8 Codex SSE to Chat Completions SSE', async () => {
   }
 });
 
+test('settles split Codex Chat terminal usage before an upstream reset', async () => {
+  const store = new Store(null, { inMemory: true, encryptionKey: Buffer.alloc(32, 3) });
+  const created = store.create(codexInput());
+  store.setCap(created.id, { capDollars: 100 });
+  let cancelled = false;
+  const encoder = new TextEncoder();
+  const chunks = [
+    'data: {"type":"response.output_text.delta","delta":"hello"}\r\n\r\n',
+    'data: {"type":"response.com',
+    'pleted","response":{"output":[],"usage":{"input_tokens":7,"output_tokens":2,"price_cost_usd":0.01}}}\r',
+    '\n\r\n'
+  ];
+  const { server, base } = await runningServer(store, async () => new Response(new ReadableStream({
+    pull(controller) {
+      if (chunks.length) controller.enqueue(encoder.encode(chunks.shift()));
+      else return new Promise(resolve => setTimeout(() => {
+        if (!cancelled) controller.error(Object.assign(new Error('upstream reset'), { code: 'ECONNRESET' }));
+        resolve();
+      }, 50));
+    },
+    cancel() { cancelled = true; }
+  }), { headers: { 'content-type': 'text/event-stream' } }));
+  try {
+    const response = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'hello' }], stream: true })
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /"finish_reason":"stop"/);
+    assert.equal((text.match(/data: \[DONE\]/g) || []).length, 1);
+    assert.equal(store.spending(created.id).spentDollars, 0.01);
+    assert.ok(store.get(created.id).lastSuccessfulAt);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    store.sqlite.close();
+  }
+});
+
 test('emits one Chat completion sentinel when Codex terminates with only DONE', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-chat-done-only-'));
   const fetchImpl = async () => new Response('data: [DONE]\n\n', {

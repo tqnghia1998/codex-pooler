@@ -1,6 +1,7 @@
 import { isPricedModel } from './pricing.js';
+import { CODEX_SEARCH_PATH } from './codex-search.js';
 
-const TOKEN_PRICED_ROUTES = new Set(['/v1/responses', '/v1/responses/compact', '/v1/chat/completions', '/v1/messages']);
+const TOKEN_PRICED_ROUTES = new Set(['/v1/responses', '/v1/responses/compact', '/v1/chat/completions', '/v1/messages', CODEX_SEARCH_PATH]);
 
 export function shareSessionDenial(auth) {
   if (auth?.kind === 'personal_share') {
