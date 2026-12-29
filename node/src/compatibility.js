@@ -429,7 +429,12 @@ async function codexContext(store, req, res, fetchImpl, upstreamDeadlines = {}, 
   if (personalKey && headerRequestedId) return null;
   if (sharedUpstreamId && headerRequestedId && headerRequestedId !== sharedUpstreamId) return null;
   const requestedId = sharedUpstreamId || headerRequestedId;
-  const candidates = store.candidatePlan({ affinityId: pinnedId, requestedId, preferredType: 'codex', requiredType: 'codex', rotateFromId: pinnedId || requestedId ? '' : rotationUpstreamId, scopeId, routeClass: COMPATIBILITY_CIRCUIT_SCOPE.routeClass, ignoreQuotaCooldown: Boolean(req.ignoreQuotaCooldown) });
+  const candidateIds = personalKey
+    ? personalSessions.map((session) => session.upstreamId)
+    : requestedId
+      ? [requestedId]
+      : null;
+  const candidates = store.candidatePlan({ affinityId: pinnedId, requestedId, preferredType: 'codex', requiredType: 'codex', rotateFromId: pinnedId || requestedId ? '' : rotationUpstreamId, candidateIds, scopeId, routeClass: COMPATIBILITY_CIRCUIT_SCOPE.routeClass, ignoreQuotaCooldown: Boolean(req.ignoreQuotaCooldown) });
   const allowed = personalKey
     ? candidates.filter((candidate) => personalSessions.some((session) => session.upstreamId === candidate.id))
     : candidates;

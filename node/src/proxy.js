@@ -922,6 +922,11 @@ function chooseUpstreamPlan(store, req, path, payload, originalPath = path, mode
   if (responsePinnedId && (requestedId && requestedId !== responsePinnedId || requestedType && store.get(responsePinnedId, scopeId)?.type !== requestedType)) {
     return { candidates: [], diagnostics: { exclusions: [{ code: 'response_pin_conflict' }] } };
   }
+  const candidateIds = personalKey
+    ? personalSessions.map((session) => session.upstreamId)
+    : (responsePinnedId || requestedId)
+      ? [responsePinnedId || requestedId]
+      : null;
   const plan = store.candidatePlanDetails({
     affinityId: pinnedId,
     ignoreQuotaCooldown: Boolean(req.ignoreQuotaCooldown),
@@ -929,6 +934,7 @@ function chooseUpstreamPlan(store, req, path, payload, originalPath = path, mode
     requestedId: responsePinnedId || requestedId, requestedType: responsePinnedId ? '' : requestedType, preferredType,
     requiredType: path === '/v1/responses/compact' || nativeCodex || ultrafast ? 'codex' : '',
     rotateFromId: pinnedId || responsePinnedId || requestedId || requestedType ? '' : rotationUpstreamId,
+    candidateIds,
     model,
     modelSupport: (upstreamId, requestedModel, generation) => {
       const supported = modelCatalog.supports(upstreamId, requestedModel, generation);
@@ -3155,6 +3161,11 @@ function chooseRawUpstream(store, req) {
   const headerRequestedId = header(req, 'x-upstream-id');
   if (sharedUpstreamId && headerRequestedId && headerRequestedId !== sharedUpstreamId) return null;
   const requestedId = sharedUpstreamId || headerRequestedId;
+  const candidateIds = personalKey
+    ? personalSessions.map((session) => session.upstreamId)
+    : requestedId
+      ? [requestedId]
+      : null;
   const candidates = store.candidatePlan({
     affinityId: pinnedId,
     ignoreQuotaCooldown: Boolean(req.ignoreQuotaCooldown),
@@ -3162,6 +3173,7 @@ function chooseRawUpstream(store, req) {
     preferredType: 'codex',
     requiredType: 'codex',
     rotateFromId: pinnedId || requestedId ? '' : rotationUpstreamId,
+    candidateIds,
     scopeId,
     apiKeyId,
     requestSeed: sessionId || header(req, 'idempotency-key') || header(req, 'x-client-request-id') || (req.gatewayRoutingSeed ||= randomUUID()),

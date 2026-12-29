@@ -689,14 +689,30 @@ function newSpending() {
   };
 }
 
-export function ensureSpending(upstream) {
-  upstream.spending ||= newSpending();
-  upstream.spending.settlements ||= {};
-  if (!upstream.spending.capStartedAt && upstream.spending.periodStartedAt) upstream.spending.capStartedAt = upstream.spending.periodStartedAt;
+export function normalizeUpstreamSpending(upstream) {
+  let changed = false;
+  if (!upstream.spending) {
+    upstream.spending = newSpending();
+    changed = true;
+  }
+  if (!upstream.spending.settlements) {
+    upstream.spending.settlements = {};
+    changed = true;
+  }
+  if (!upstream.spending.capStartedAt && upstream.spending.periodStartedAt) {
+    upstream.spending.capStartedAt = upstream.spending.periodStartedAt;
+    changed = true;
+  }
   if (!Number.isSafeInteger(upstream.spending.spentCostMicros)) {
     upstream.spending.spentCostMicros = Math.max(0, Math.round((Number(upstream.spending.spentCredits) || 0) * MICROS_PER_CREDIT));
+    changed = true;
   }
-  pruneSettlements(upstream.spending);
+  if (pruneSettlements(upstream.spending)) changed = true;
+  return changed;
+}
+
+export function ensureSpending(upstream) {
+  normalizeUpstreamSpending(upstream);
   return upstream.spending;
 }
 
@@ -711,10 +727,17 @@ export function spendingSummary(spending = {}) {
 
   const settlements = spending.settlements || {};
   let lastActivityAt = spending.lastActivityAt || null;
-  for (const s of Object.values(settlements)) {
+  let lastActivityMs = lastActivityAt ? Date.parse(lastActivityAt) : -Infinity;
+  let settlementCount = 0;
+  for (const key in settlements) {
+    if (!Object.hasOwn(settlements, key)) continue;
+    settlementCount += 1;
+    const s = settlements[key];
     if (s && s.startedAt) {
-      if (!lastActivityAt || new Date(s.startedAt) > new Date(lastActivityAt)) {
+      const startedMs = Date.parse(s.startedAt);
+      if (!lastActivityAt || startedMs > lastActivityMs) {
         lastActivityAt = s.startedAt;
+        lastActivityMs = startedMs;
       }
     }
   }
@@ -733,7 +756,7 @@ export function spendingSummary(spending = {}) {
     continuationStatus: capCredits <= 0 ? 'spend_cap_unset' : spentCredits < capCredits * 1.25 ? 'allowed' : 'spend_cap_reached',
     capStartedAt: spending.capStartedAt || null,
     lastActivityAt,
-    settlementCount: Object.keys(settlements).length
+    settlementCount
   };
 }
 
@@ -798,11 +821,16 @@ export function recordUsage(upstream, input) {
 }
 
 function pruneSettlements(spending) {
+  const keys = Object.keys(spending.settlements);
+  if (keys.length <= SETTLEMENT_LIMIT) return false;
   // ponytail: retain recent settlement IDs for duplicate delivery; use SQLite if this idempotency window is too short.
-  const overflow = Object.entries(spending.settlements).sort(([, a], [, b]) => Date.parse(a.startedAt || 0) - Date.parse(b.startedAt || 0)).slice(0, Math.max(0, Object.keys(spending.settlements).length - SETTLEMENT_LIMIT));
+  const overflow = Object.entries(spending.settlements)
+    .sort(([, a], [, b]) => Date.parse(a.startedAt || 0) - Date.parse(b.startedAt || 0))
+    .slice(0, keys.length - SETTLEMENT_LIMIT);
   // A settlement older than this window cannot be deduplicated: it is counted again rather than risk dropping a
   // slow request that legitimately settles after 100 newer ones, which under load is the far more common case.
   for (const [id] of overflow) delete spending.settlements[id];
+  return overflow.length > 0;
 }
 
 function parseDate(value, label) {

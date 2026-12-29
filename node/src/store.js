@@ -19,6 +19,7 @@ import {
   isSupportedClaudeOAuthUpstream,
   number,
   normalizeClaudeBaseUrl,
+  normalizeUpstreamSpending,
   publicUpstream,
   recordUsage,
   setSpendingCap,
@@ -218,13 +219,11 @@ export class Store {
   // but should not repeatedly project and rescan the same collection.
   listForModelCatalog(scopeId = null) {
     const db = this.load();
-    let changed = false;
+    const changedUpstreams = [];
     for (const upstream of db.upstreams) {
-      const before = JSON.stringify(upstream.spending);
-      ensureSpending(upstream);
-      changed ||= before !== JSON.stringify(upstream.spending);
+      if (normalizeUpstreamSpending(upstream)) changedUpstreams.push(upstream);
     }
-    if (changed) this.save(db);
+    if (changedUpstreams.length) this.saveChanges(db, { upstreams: changedUpstreams });
     return scoped(db.upstreams, scopeId);
   }
 
@@ -411,6 +410,28 @@ export class Store {
     return true;
   }
 
+  applyPersistedRecord(collection, key, value) {
+    if (collection === 'upstreams') {
+      if (value === null) return false;
+      return this.replacePersistedUpstream(key, value);
+    }
+    if (!['sessions', 'responsePins', 'nativeTurnReceipts', 'nativeWebsocketSizeRecoveries'].includes(collection)) {
+      return false;
+    }
+    const db = this.load();
+    const recordId = JSON.stringify([collection, key]);
+    if (value === null) {
+      delete db[collection][key];
+      this.persistedRecords?.delete(recordId);
+      this.persistedCollections?.get(collection)?.delete(recordId);
+      return true;
+    }
+    db[collection][key] = JSON.parse(value);
+    this.persistedRecords?.set(recordId, value);
+    this.indexPersistedRecord(recordId);
+    return true;
+  }
+
   recordTokenRefreshFailure(id, error, expectedEpoch = null) {
     const db = this.load();
     const upstream = findOrThrow(db, id);
@@ -481,7 +502,7 @@ export class Store {
     if (upstream.type === 'codex' && accessTokenExpiresAt === upstream.accessTokenExpiresAt
       && sameExceptCookies(previousCredentials, credentials)) {
       upstream.credentials = encryptCredentials(credentials, this.key);
-      this.save(db);
+      this.saveChanges(db, { upstreams: [upstream] });
       return true;
     }
     const accessTokenChanged = ['codex', 'claude'].includes(upstream.type)
@@ -500,7 +521,7 @@ export class Store {
       delete upstream.compatibility;
     }
     upstream.updatedAt = new Date().toISOString();
-    this.save(db);
+    this.saveChanges(db, { upstreams: [upstream] });
     this.notifyUpstreamsChange();
     return true;
   }
@@ -542,7 +563,7 @@ export class Store {
     upstream.name = upstream.name?.trim() || deriveUpstreamName(upstream.type, upstream);
     upstream.credentials = encryptCredentials(credentials, this.key);
     upstream.updatedAt = new Date().toISOString();
-    this.save(db);
+    this.saveChanges(db, { upstreams: [upstream] });
     this.notifyUpstreamsChange();
     return upstream;
   }
@@ -567,7 +588,7 @@ export class Store {
     if (JSON.stringify(previous) === JSON.stringify(sanitized)) return false;
     upstream.claudeDeviceProfiles = sanitized;
     upstream.updatedAt = new Date().toISOString();
-    this.save(db);
+    this.saveChanges(db, { upstreams: [upstream] });
     this.notifyUpstreamsChange();
     return true;
   }
@@ -577,7 +598,7 @@ export class Store {
     const upstream = findOrThrow(db, id);
     upstream.tokenRefresh = tokenRefresh;
     upstream.updatedAt = new Date().toISOString();
-    this.save(db);
+    this.saveChanges(db, { upstreams: [upstream] });
     this.notifyUpstreamsChange();
     return publicUpstream(upstream);
   }
@@ -847,10 +868,22 @@ export class Store {
     };
   }
 
-  candidatePlanDetails({ affinityId = '', pinnedId = null, requestedId = '', requestedType = '', preferredType = '', requiredType = '', rotateFromId = '', model = '', requirements = {}, modelSupport = null, ignoreModelRestrictions = false, ignoreQuotaCooldown = false, allowUnknownQuota = false, ignoreSpendingCap = false, routeClass = 'proxy_http', strategy = null, requestSeed = '', promptCacheKey = '', apiKeyId = '', now = Date.now(), scopeId = null } = {}) {
+  candidatePlanDetails({ affinityId = '', pinnedId = null, requestedId = '', requestedType = '', preferredType = '', requiredType = '', rotateFromId = '', candidateIds = null, model = '', requirements = {}, modelSupport = null, ignoreModelRestrictions = false, ignoreQuotaCooldown = false, allowUnknownQuota = false, ignoreSpendingCap = false, routeClass = 'proxy_http', strategy = null, requestSeed = '', promptCacheKey = '', apiKeyId = '', now = Date.now(), scopeId = null } = {}) {
     const db = this.load();
     const selectedStrategy = normalizeRoutingStrategy(strategy ?? db.routingPolicy?.strategy);
-    const upstreams = scoped(db.upstreams, scopeId);
+    let upstreams;
+    if (candidateIds) {
+      upstreams = [];
+      const seen = new Set();
+      for (const id of candidateIds) {
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const upstream = this.upstreamById?.get(id);
+        if (upstream && (!scopeId || upstream.scopeId === scopeId)) upstreams.push(upstream);
+      }
+    } else {
+      upstreams = scoped(db.upstreams, scopeId);
+    }
     const exclusions = new Map();
     const exclude = (upstream, code) => {
       if (upstream && !exclusions.has(upstream.id)) exclusions.set(upstream.id, routingDiagnostic(upstream, now, { code }));
@@ -862,7 +895,7 @@ export class Store {
     }
     const eligibility = eligibilityFromUpstreams(upstreams, pinnedId, now, ignoreQuotaCooldown, allowUnknownQuota, ignoreSpendingCap);
     for (const item of eligibility.exclusions) {
-      exclude(upstreams.find((upstream) => upstream.id === item.id), item.code);
+      exclude(this.upstreamById?.get(item.id) || upstreams.find((upstream) => upstream.id === item.id), item.code);
     }
     let candidates = eligibility.eligible;
     const automatic = !requestedId && !pinnedId;
@@ -1088,7 +1121,7 @@ export class Store {
     delete upstream.health;
     upstream.healthGeneration = generation + 1;
     upstream.updatedAt = new Date().toISOString();
-    this.save(db);
+    this.saveChanges(db, { upstreams: [upstream] });
     this.notifyUpstreamsChange();
     return publicUpstream(upstream);
   }
@@ -1135,7 +1168,7 @@ export class Store {
         }
       : normalized;
     pruneCompatibility(compatibility);
-    this.save(db);
+    this.saveChanges(db, { upstreams: [upstream] });
     return { status: 'active', fact: structuredClone(facts[key]), replaced: Boolean(current) };
   }
 
@@ -1149,7 +1182,7 @@ export class Store {
       if (!entry) continue;
       const [key, fact] = entry;
       delete compatibility.facts[key];
-      this.save(db);
+      this.saveChanges(db, { upstreams: [upstream] });
       return { upstreamId: upstream.id, key, fact: structuredClone(fact) };
     }
     return false;
@@ -1203,15 +1236,38 @@ export class Store {
   pinResponse(responseId, upstreamId, scopeId = DEFAULT_SCOPE_ID, apiKeyId = null) {
     if (!validResponseId(responseId) || !apiKeyId) return;
     const db = this.load();
-    if (!scoped(db.upstreams, scopeId).some((upstream) => upstream.id === upstreamId)) throw notFound();
-    const now = new Date().toISOString();
+    const upstream = this.upstreamById?.get(upstreamId);
+    if (!upstream || (scopeId && upstream.scopeId !== scopeId)) throw notFound();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const removed = [];
     for (const [key, entry] of Object.entries(db.responsePins)) {
-      if (!entry || Date.now() - Date.parse(entry.lastUsedAt) > RESPONSE_PIN_TTL_MS) delete db.responsePins[key];
+      if (!entry || nowMs - Date.parse(entry.lastUsedAt) > RESPONSE_PIN_TTL_MS) {
+        delete db.responsePins[key];
+        removed.push(key);
+      }
     }
-    db.responsePins[responsePinKey(scopeId, apiKeyId, responseId)] = { upstreamId, scopeId, apiKeyId, lastUsedAt: now };
-    const overflow = Object.entries(db.responsePins).sort(([, a], [, b]) => Date.parse(a.lastUsedAt || 0) - Date.parse(b.lastUsedAt || 0)).slice(0, Math.max(0, Object.keys(db.responsePins).length - RESPONSE_PIN_LIMIT));
-    for (const [key] of overflow) delete db.responsePins[key];
-    this.saveChanges(db, { collections: ['responsePins'] });
+    const pinKey = responsePinKey(scopeId, apiKeyId, responseId);
+    db.responsePins[pinKey] = { upstreamId, scopeId, apiKeyId, lastUsedAt: now };
+    const pinKeys = Object.keys(db.responsePins);
+    if (pinKeys.length > RESPONSE_PIN_LIMIT) {
+      const overflow = Object.entries(db.responsePins)
+        .sort(([, a], [, b]) => Date.parse(a.lastUsedAt || 0) - Date.parse(b.lastUsedAt || 0))
+        .slice(0, pinKeys.length - RESPONSE_PIN_LIMIT);
+      for (const [key] of overflow) {
+        delete db.responsePins[key];
+        removed.push(key);
+      }
+    }
+    const updates = new Map();
+    if (Object.hasOwn(db.responsePins, pinKey)) {
+      updates.set(JSON.stringify(['responsePins', pinKey]), JSON.stringify(db.responsePins[pinKey]));
+    }
+    const removals = [...new Set(removed)]
+      .filter((key) => !Object.hasOwn(db.responsePins, key))
+      .map((key) => JSON.stringify(['responsePins', key]))
+      .filter((recordId) => this.persistedRecords?.has(recordId));
+    this.persistRecordChanges(updates, removals);
   }
 
   responseUpstream(responseId, scopeId = DEFAULT_SCOPE_ID, apiKeyId = null) {
@@ -1220,7 +1276,8 @@ export class Store {
     const key = responsePinKey(scopeId, apiKeyId, responseId);
     const entry = db.responsePins[key];
     if (!entry || entry.scopeId !== scopeId || entry.apiKeyId !== apiKeyId || Date.now() - Date.parse(entry.lastUsedAt) > RESPONSE_PIN_TTL_MS) return null;
-    if (!scoped(db.upstreams, scopeId).some((upstream) => upstream.id === entry.upstreamId)) return null;
+    const upstream = this.upstreamById?.get(entry.upstreamId);
+    if (!upstream || (scopeId && upstream.scopeId !== scopeId)) return null;
     entry.lastUsedAt = new Date().toISOString();
     this.persistRecordChanges(new Map([[JSON.stringify(['responsePins', key]), JSON.stringify(entry)]]));
     return entry.upstreamId;
@@ -1230,17 +1287,39 @@ export class Store {
     if (!sessionId) return;
     if (sessionId.length > SESSION_ID_MAX_LENGTH) throw Object.assign(new Error(`x-codex-session-id must be at most ${SESSION_ID_MAX_LENGTH} characters`), { statusCode: 400 });
     const db = this.load();
-    if (!scoped(db.upstreams, scopeId).some((upstream) => upstream.id === upstreamId)) throw notFound();
-    const now = new Date().toISOString();
+    const upstream = this.upstreamById?.get(upstreamId);
+    if (!upstream || (scopeId && upstream.scopeId !== scopeId)) throw notFound();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const removed = [];
     for (const [id, entry] of Object.entries(db.sessions)) {
-      if (typeof entry !== 'string' && Date.now() - Date.parse(entry.lastUsedAt) > SESSION_TTL_MS) delete db.sessions[id];
+      if (typeof entry !== 'string' && nowMs - Date.parse(entry.lastUsedAt) > SESSION_TTL_MS) {
+        delete db.sessions[id];
+        removed.push(id);
+      }
     }
     const key = sessionKey(scopeId, apiKeyId, sessionId);
     const previous = db.sessions[key];
     db.sessions[key] = { upstreamId, scopeId, apiKeyId, lastUsedAt: now, spentCostMicros: previous?.upstreamId === upstreamId ? previous.spentCostMicros || 0 : 0 };
-    const overflow = Object.entries(db.sessions).sort(([, a], [, b]) => Date.parse(a.lastUsedAt || 0) - Date.parse(b.lastUsedAt || 0)).slice(0, Math.max(0, Object.keys(db.sessions).length - SESSION_LIMIT));
-    for (const [id] of overflow) delete db.sessions[id];
-    this.saveChanges(db, { collections: ['sessions'] });
+    const sessionKeys = Object.keys(db.sessions);
+    if (sessionKeys.length > SESSION_LIMIT) {
+      const overflow = Object.entries(db.sessions)
+        .sort(([, a], [, b]) => Date.parse(a.lastUsedAt || 0) - Date.parse(b.lastUsedAt || 0))
+        .slice(0, sessionKeys.length - SESSION_LIMIT);
+      for (const [id] of overflow) {
+        delete db.sessions[id];
+        removed.push(id);
+      }
+    }
+    const updates = new Map();
+    if (Object.hasOwn(db.sessions, key)) {
+      updates.set(JSON.stringify(['sessions', key]), JSON.stringify(db.sessions[key]));
+    }
+    const removals = [...new Set(removed)]
+      .filter((id) => !Object.hasOwn(db.sessions, id))
+      .map((id) => JSON.stringify(['sessions', id]))
+      .filter((recordId) => this.persistedRecords?.has(recordId));
+    this.persistRecordChanges(updates, removals);
   }
 
   addSessionUsage(sessionId, upstreamId, settledCostMicros, scopeId = DEFAULT_SCOPE_ID, apiKeyId = null) {

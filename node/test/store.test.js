@@ -364,6 +364,67 @@ test('accepts a coalesced credential refresh already persisted by another caller
   }
 });
 
+test('hot-path upstream updates persist only the touched upstream record without full-store save', () => {
+  const { dir, store } = tempStore();
+  try {
+    const codex = store.create({
+      type: 'codex',
+      authJson: JSON.stringify({ tokens: {
+        access_token: 'codex-access-1',
+        refresh_token: 'codex-refresh-1',
+        id_token: 'codex-id-1'
+      } })
+    });
+    const claude = store.create({
+      type: 'claude',
+      authJson: JSON.stringify({ claudeAiOauth: {
+        accessToken: 'sk-ant-oat-initial',
+        refreshToken: 'sk-ant-ort-initial',
+        expiresAt: Date.now() + 60_000
+      } })
+    });
+    store.pinSession('sess-unrelated', codex.id);
+
+    let fullSaves = 0;
+    const observedBatches = [];
+    const originalSave = store.save.bind(store);
+    const originalPersist = store.persistRecordChanges.bind(store);
+    store.save = (...args) => {
+      fullSaves += 1;
+      return originalSave(...args);
+    };
+    store.persistRecordChanges = (next, removals = []) => {
+      observedBatches.push({ keys: [...next.keys()], removals: [...removals] });
+      return originalPersist(next, removals);
+    };
+
+    const codexCreds = store.credentials(codex.id);
+    assert.equal(store.persistCredentials(codex.id, { ...codexCreds, codexCookies: 'cf=one' }, store.get(codex.id).accessTokenExpiresAt), true);
+    assert.equal(store.persistCredentials(codex.id, { ...store.credentials(codex.id), accessToken: 'codex-access-2' }, '2030-01-01T00:00:00.000Z'), true);
+    store.setTokenRefresh(codex.id, { status: 'ok', finishedAt: new Date().toISOString() });
+    store.persistClaudeIdentity(claude.id, { email: 'claude@example.test', deviceId: 'dev-1' });
+    assert.equal(store.persistClaudeDeviceProfiles(claude.id, {
+      cli: { userAgent: 'claude-cli/2.0', packageVersion: '2.0.0', runtimeVersion: '24.0.0' }
+    }), true);
+
+    assert.equal(fullSaves, 0, 'hot-path upstream writes must use incremental saveChanges instead of full save');
+    assert.equal(observedBatches.length, 5);
+    for (const batch of observedBatches) {
+      assert.equal(batch.keys.length, 1);
+      assert.equal(batch.removals.length, 0);
+    }
+
+    const reopened = new Store(dir);
+    assert.equal(reopened.credentials(codex.id).accessToken, 'codex-access-2');
+    assert.equal(reopened.get(codex.id).tokenRefresh.status, 'ok');
+    assert.equal(reopened.get(claude.id).email, 'claude@example.test');
+    assert.equal(reopened.get(claude.id).claudeDeviceProfiles.cli.packageVersion, '2.0.0');
+    assert.equal(reopened.sessionUpstream('sess-unrelated'), codex.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('keeps routing within one loaded database snapshot', () => {
   const { dir, store } = tempStore();
   try {
@@ -863,6 +924,81 @@ test('loads records from newer collections and drops expired size-recovery marke
   } finally {
     store.sqlite.close();
     reopened?.sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('candidatePlanDetails candidateIds scopes routing without scanning unrelated upstreams', () => {
+  const { dir, store } = tempStore();
+  try {
+    const first = store.create({ type: 'codex', accountId: 'cand-1', email: 'c1@example.com', accessToken: 'tok-1' });
+    const second = store.create({ type: 'codex', accountId: 'cand-2', email: 'c2@example.com', accessToken: 'tok-2' });
+    const third = store.create({ type: 'codex', accountId: 'cand-3', email: 'c3@example.com', accessToken: 'tok-3' });
+    store.setCap(first.id, { capDollars: 20 });
+    store.setCap(second.id, { capDollars: 20 });
+    store.setCap(third.id, { capDollars: 20 });
+
+    const plan = store.candidatePlanDetails({
+      candidateIds: [first.id, third.id, 'missing-id'],
+      model: 'gpt-5.4',
+      allowUnknownQuota: true
+    });
+    assert.deepEqual(plan.candidates.map((item) => item.id).sort(), [first.id, third.id].sort());
+    assert.equal(plan.diagnostics.exclusions.some((item) => item.id === second.id), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listForModelCatalog, pinSession, pinResponse, and applyPersistedRecord stay incremental', () => {
+  const { dir, store } = tempStore();
+  let reopened;
+  try {
+    const upstream = store.create({ type: 'codex', accountId: 'inc-1', email: 'inc@example.com', accessToken: 'tok-1' });
+    store.setCap(upstream.id, { capDollars: 20 });
+
+    let fullSaves = 0;
+    let collectionSaves = 0;
+    const originalSave = store.save.bind(store);
+    const originalSaveChanges = store.saveChanges.bind(store);
+    store.save = (...args) => {
+      fullSaves += 1;
+      return originalSave(...args);
+    };
+    store.saveChanges = (...args) => {
+      collectionSaves += 1;
+      return originalSaveChanges(...args);
+    };
+
+    assert.equal(store.listForModelCatalog().length, 1);
+    assert.equal(fullSaves, 0);
+    assert.equal(collectionSaves, 0);
+
+    store.pinSession('sess-1', upstream.id, 'default', 'key-1');
+    store.pinResponse('resp_1', upstream.id, 'default', 'key-1');
+    assert.equal(fullSaves, 0);
+    assert.equal(collectionSaves, 0);
+
+    const remoteSession = JSON.stringify({
+      upstreamId: upstream.id,
+      scopeId: 'default',
+      apiKeyId: 'key-2',
+      lastUsedAt: new Date().toISOString(),
+      spentCostMicros: 0
+    });
+    assert.equal(store.applyPersistedRecord('sessions', 'default:key-2:sess-2', remoteSession), true);
+    assert.equal(store.sessionUpstream('sess-2', 'default', 'key-2'), upstream.id);
+    assert.equal(store.applyPersistedRecord('sessions', 'default:key-2:sess-2', null), true);
+    assert.equal(store.sessionUpstream('sess-2', 'default', 'key-2'), null);
+    assert.equal(store.applyPersistedRecord('scopes', 'default', '{}'), false);
+
+    store.sqlite.close();
+    reopened = new Store(dir);
+    assert.equal(reopened.sessionUpstream('sess-1', 'default', 'key-1'), upstream.id);
+    assert.equal(reopened.responseUpstream('resp_1', 'default', 'key-1'), upstream.id);
+  } finally {
+    try { store.sqlite.close(); } catch {}
+    try { reopened?.sqlite.close(); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
 });
