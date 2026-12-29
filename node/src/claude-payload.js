@@ -9,6 +9,10 @@ const regexCache = new Map();
 // provider-specific request shaping. Keep the Node representation JSON-native
 // so an embedding application can pass the same rule shape without bringing a
 // YAML parser into the gateway.
+export function hasClaudePayloadRules(config) {
+  return Boolean(payloadConfig(config));
+}
+
 export function applyClaudePayloadConfig(payload, {
   config = null,
   original = payload,

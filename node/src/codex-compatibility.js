@@ -73,15 +73,81 @@ export function prepareCodexMultiAgentRequest(payload, req, options = {}) {
   const enabled = options.optimizeMultiAgentV2 === true && isOfficialCodexClient(req);
   const orphanEnabled = options.orphanDelegationCompatibility === true && isOfficialCodexClient(req);
   if (!enabled && !orphanEnabled) return { payload, optimized: false };
+  const rewriteOrphan = orphanEnabled && header(req, 'x-openai-subagent').toLowerCase() === 'collab_spawn'
+    && hasOrphanDelegation(payload);
+  const rewriteMultiAgent = enabled && hasCodexMultiAgentRewriteTargets(payload);
+  if (!rewriteOrphan && !rewriteMultiAgent) return { payload, optimized: false };
   let updated = structuredClone(payload);
-  if (orphanEnabled && header(req, 'x-openai-subagent').toLowerCase() === 'collab_spawn') {
-    updated = rewriteOrphanDelegation(updated);
-  }
-  if (!enabled) return { payload: updated, optimized: false };
+  if (rewriteOrphan) updated = rewriteOrphanDelegation(updated);
+  if (!rewriteMultiAgent) return { payload: updated, optimized: false };
   rewriteAgentMessageContent(updated);
   removeCollaborationMessageEncryption(updated);
   const optimized = renameCollaborationNamespace(updated);
   return { payload: updated, optimized };
+}
+
+function hasOrphanDelegation(payload) {
+  if (!Array.isArray(payload?.input)) return false;
+  let hasCandidateOutput = false;
+  for (const item of payload.input) {
+    if (item?.type === 'function_call_output'
+      && item.namespace === 'codex_app'
+      && ['create_thread', 'send_message_to_thread'].includes(item.name)) {
+      hasCandidateOutput = true;
+      break;
+    }
+  }
+  if (!hasCandidateOutput) return false;
+  const available = new Map();
+  for (const item of payload.input) {
+    if (item?.type !== 'function_call' || typeof item.call_id !== 'string') continue;
+    available.set(item.call_id, (available.get(item.call_id) || 0) + 1);
+  }
+  for (const item of payload.input) {
+    if (item?.type !== 'function_call_output') continue;
+    if (typeof item.call_id === 'string' && (available.get(item.call_id) || 0) > 0) {
+      available.set(item.call_id, available.get(item.call_id) - 1);
+      continue;
+    }
+    if (item.namespace === 'codex_app' && ['create_thread', 'send_message_to_thread'].includes(item.name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasCodexMultiAgentRewriteTargets(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  for (const item of payload.input || []) {
+    if (item?.type === 'agent_message' && Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (part?.type === 'encrypted_content' && typeof part.encrypted_content === 'string') return true;
+      }
+    }
+  }
+  let needsToolRewrite = false;
+  const checkTool = (tool) => {
+    if (needsToolRewrite) return;
+    if (['spawn_agent', 'send_message', 'followup_task'].includes(tool?.name)) {
+      const message = tool.parameters?.properties?.message;
+      if (message && typeof message === 'object' && Object.hasOwn(message, 'encrypted')) {
+        needsToolRewrite = true;
+        return;
+      }
+    }
+    if (tool?.type === 'namespace' && tool.name === 'collaboration' && hasSpawnAgent(tool.tools)) {
+      needsToolRewrite = true;
+    }
+  };
+  walkTools(payload.tools, checkTool);
+  if (needsToolRewrite) return true;
+  for (const item of payload.input || []) {
+    if (item?.type === 'additional_tools') {
+      walkTools(item.tools, checkTool);
+      if (needsToolRewrite) return true;
+    }
+  }
+  return false;
 }
 
 export function restoreCodexMultiAgentResponse(value, optimized) {

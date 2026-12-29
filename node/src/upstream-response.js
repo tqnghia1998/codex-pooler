@@ -1,4 +1,4 @@
-import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 import { Decompress as ZstdDecompress } from 'fzstd';
 import { readWithIdleDeadline } from './upstream-deadlines.js';
 
@@ -21,7 +21,7 @@ export async function decodeClaudeResponse(response, { maxBytes = DEFAULT_MAX_BY
     return rebuildResponse(response, streamFromReader(reader, first));
   }
   const compressed = Buffer.from(await readResponseBody(reader, first, maxBytes, upstreamDeadlines));
-  const decoded = decodeBytes(compressed, encoding, maxBytes);
+  const decoded = await decodeBytes(compressed, encoding, maxBytes);
   const headers = new Headers(response.headers);
   headers.delete('content-encoding');
   headers.delete('content-length');
@@ -107,17 +107,17 @@ async function readResponseBody(reader, first, maxBytes, upstreamDeadlines) {
   }
 }
 
-function decodeBytes(input, encoding, maxBytes) {
+async function decodeBytes(input, encoding, maxBytes) {
   let decoded = input;
   const encodings = encoding.split(',').map((value) => value.trim().toLowerCase()).filter(Boolean);
   if (!encodings.length) encodings.push(isGzip(decoded) ? 'gzip' : 'zstd');
   for (let index = encodings.length - 1; index >= 0; index -= 1) {
     const name = encodings[index];
     try {
-      decoded = name === 'gzip' ? gunzipSync(decoded, { maxOutputLength: maxBytes })
+      decoded = name === 'gzip' ? zlib.gunzipSync(decoded, { maxOutputLength: maxBytes })
         : name === 'deflate' ? inflateDeflate(decoded, maxBytes)
-          : name === 'br' ? brotliDecompressSync(decoded, { maxOutputLength: maxBytes })
-              : name === 'zstd' ? decompressZstd(decoded, maxBytes)
+          : name === 'br' ? zlib.brotliDecompressSync(decoded, { maxOutputLength: maxBytes })
+              : name === 'zstd' ? await decompressZstd(decoded, maxBytes)
                 : name === 'compress' ? decompressUnixCompress(decoded, maxBytes)
                 : name === 'identity' ? decoded
                 : (() => { throw new Error(`unsupported content encoding ${name}`); })();
@@ -131,13 +131,30 @@ function decodeBytes(input, encoding, maxBytes) {
 
 function inflateDeflate(input, maxBytes) {
   try {
-    return inflateSync(input, { maxOutputLength: maxBytes });
+    return zlib.inflateSync(input, { maxOutputLength: maxBytes });
   } catch {
-    return inflateRawSync(input, { maxOutputLength: maxBytes });
+    return zlib.inflateRawSync(input, { maxOutputLength: maxBytes });
   }
 }
 
-function decompressZstd(input, maxBytes) {
+async function decompressZstd(input, maxBytes) {
+  if (!input.length) return Buffer.alloc(0);
+  if (typeof zlib.createZstdDecompress === 'function') {
+    const decoder = zlib.createZstdDecompress({ chunkSize: 64 * 1024 });
+    const chunks = [];
+    let size = 0;
+    try {
+      decoder.end(input);
+      for await (const chunk of decoder) {
+        size += chunk.length;
+        if (size > maxBytes) throw new Error('Decoded upstream response is too large');
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks, size);
+    } finally {
+      decoder.destroy();
+    }
+  }
   const chunks = [];
   let size = 0;
   const decoder = new ZstdDecompress((chunk) => {

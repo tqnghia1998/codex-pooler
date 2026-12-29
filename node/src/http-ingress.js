@@ -1,4 +1,4 @@
-import { createGunzip, createInflate } from 'node:zlib';
+import * as zlib from 'node:zlib';
 import { Decompress as ZstdDecompress } from 'fzstd';
 
 export const DEFAULT_INGRESS_LIMITS = Object.freeze({
@@ -128,7 +128,11 @@ function readBounded(req, maxBytes, code, message, timeoutMs) {
 }
 
 async function decompressZlib(compressed, encoding, limits) {
-  const decoder = encoding === 'gzip' ? createGunzip() : createInflate();
+  const decoder = encoding === 'gzip' ? zlib.createGunzip() : zlib.createInflate();
+  return decompressStream(decoder, compressed, limits);
+}
+
+async function decompressStream(decoder, compressed, limits) {
   const chunks = [];
   let size = 0;
   let timedOut = false;
@@ -154,8 +158,12 @@ async function decompressZlib(compressed, encoding, limits) {
   }
 }
 
-function decompressZstd(compressed, limits) {
+async function decompressZstd(compressed, limits) {
   validateZstdFrames(compressed, limits);
+  if (!compressed.length) return Buffer.alloc(0);
+  if (typeof zlib.createZstdDecompress === 'function') {
+    return decompressStream(zlib.createZstdDecompress({ chunkSize: 64 * 1024 }), compressed, limits);
+  }
   const chunks = [];
   let size = 0;
   const deadline = Date.now() + limits.decompressionTimeoutMs;

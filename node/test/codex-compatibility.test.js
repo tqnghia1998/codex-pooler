@@ -9,6 +9,7 @@ import {
   sanitizeCodexInputItemIds
 } from '../src/codex-compatibility.js';
 import { inspectInitialSseEvent } from '../src/proxy.js';
+import { restoreClaudeThinkingReplay } from '../src/claude-thinking-replay.js';
 
 const officialCodexRequest = {
   headers: {
@@ -171,4 +172,42 @@ test('passes through bootstrap data unchanged when event or byte bounds are reac
     assert.equal(inspected.retryable, false);
     assert.equal(await inspected.response.text(), raw);
   }
+});
+
+test('prepareCodexMultiAgentRequest and restoreClaudeThinkingReplay skip deep cloning when untouched', () => {
+  const plainCodexPayload = {
+    model: 'gpt-5.4',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+    tools: [{ type: 'function', name: 'shell', parameters: { type: 'object', properties: {} } }]
+  };
+  const untouched = prepareCodexMultiAgentRequest(plainCodexPayload, officialCodexRequest, {
+    optimizeMultiAgentV2: true,
+    orphanDelegationCompatibility: true
+  });
+  assert.equal(untouched.optimized, false);
+  assert.equal(untouched.payload, plainCodexPayload, 'must not deep-clone payload when no rewrite targets exist');
+
+  const untouchedClaudeBody = {
+    model: 'claude-sonnet-4-6',
+    system: [{ type: 'text', text: 'system' }],
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: [{ type: 'text', text: 'hello' }] }
+    ]
+  };
+  const noReplay = restoreClaudeThinkingReplay(untouchedClaudeBody, []);
+  assert.equal(noReplay.restored, false);
+  assert.equal(noReplay.body, untouchedClaudeBody);
+
+  const cached = [
+    { type: 'thinking', thinking: 'hmm', signature: 'sig-1' },
+    { type: 'text', text: 'hello' }
+  ];
+  const replayed = restoreClaudeThinkingReplay(untouchedClaudeBody, [cached]);
+  assert.equal(replayed.restored, true);
+  assert.notEqual(replayed.body, untouchedClaudeBody);
+  assert.equal(replayed.body.system, untouchedClaudeBody.system, 'untouched fields stay shared via copy-on-write');
+  assert.equal(replayed.body.messages[0], untouchedClaudeBody.messages[0], 'untouched messages stay shared');
+  assert.deepEqual(replayed.body.messages[1].content, cached);
+  assert.deepEqual(untouchedClaudeBody.messages[1].content, [{ type: 'text', text: 'hello' }], 'original body stays immutable');
 });

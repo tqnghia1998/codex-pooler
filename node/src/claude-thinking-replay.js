@@ -64,27 +64,30 @@ export function clearClaudeThinkingReplay(scope) {
 }
 
 export function restoreClaudeThinkingReplay(body, cachedContents) {
-  if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)
+    || !Array.isArray(cachedContents) || !cachedContents.length) {
     return { body, restored: false };
   }
-  let updated = structuredClone(body);
+  let updatedMessages = null;
   let restored = false;
-  for (const cached of Array.isArray(cachedContents) ? cachedContents : []) {
+  for (const cached of cachedContents) {
     const cachedParts = nonThinkingParts(cached);
     if (!cachedParts) continue;
-    for (let index = updated.messages.length - 1; index >= 0; index -= 1) {
-      const message = updated.messages[index];
+    const messages = updatedMessages || body.messages;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
       if (!message || String(message.role || '').trim().toLowerCase() !== 'assistant') continue;
       const currentContent = message.content;
       if (hasThinking(currentContent)) continue;
       const currentParts = nonThinkingParts(currentContent);
       if (!currentParts || !jsonEqual(currentParts, cachedParts)) continue;
-      message.content = structuredClone(cached);
+      if (!updatedMessages) updatedMessages = body.messages.slice();
+      updatedMessages[index] = { ...message, content: structuredClone(cached) };
       restored = true;
       break;
     }
   }
-  return { body: restored ? updated : body, restored };
+  return { body: restored ? { ...body, messages: updatedMessages } : body, restored };
 }
 
 export async function captureClaudeThinkingReplayResponse(scope, response, upstreamDeadlines = {}) {

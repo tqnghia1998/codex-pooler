@@ -4,7 +4,7 @@ import { CLAUDE_BIP39_WORDS } from './claude-bip39.js';
 import { fetchProfile } from './claude-oauth.js';
 import { HttpError } from './http-ingress.js';
 import { GATEWAY_IDENTITY, claudeCredentialKind, claudeMetadataModelConfigs, claudeMetadataModelPrefix, deriveClaudeAccountId, isClaudeOAuthToken, isClaudeOAuthUpstream } from './domain.js';
-import { applyClaudePayloadConfig } from './claude-payload.js';
+import { applyClaudePayloadConfig, hasClaudePayloadRules } from './claude-payload.js';
 import { cacheClaudeThinkingReplay, clearClaudeThinkingReplay, getClaudeThinkingReplay, restoreClaudeThinkingReplay } from './claude-thinking-replay.js';
 import { CLAUDE_CODE_VERSION } from './claude-client-version.js';
 
@@ -84,7 +84,7 @@ export function forgetClaudeThinkingReplay(scope) {
 // envelope that Anthropic expects from the Claude Code entrypoint.
 export function prepareClaudeRequestBody({ req, body, credentials, upstream, countTokens = false, sessionId = claudeSessionIdForRequest(req, body, countTokens), claudeConfig = null, requestPath = '', skipDiagnostics = false }) {
   const oauth = isClaudeOAuthCredential(credentials, upstream);
-  const originalBody = plainObject(body) || Array.isArray(body) ? structuredClone(body) : body;
+  const originalBody = hasClaudePayloadRules(claudeConfig) && (plainObject(body) || Array.isArray(body)) ? structuredClone(body) : body;
   const routedModel = stripClaudeModelPrefix(body?.model, upstream);
   const modelAlias = resolveClaudeModelAlias(routedModel, upstream, claudeConfig);
   const cliProfile = isClaudeCliProfileCredential(credentials, upstream);
