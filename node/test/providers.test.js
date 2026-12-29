@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CLAUDE_OAUTH_USAGE_URL, codexRefreshFailureCode, codexRefreshFailureDetail, ensureProviderCredentials, refreshQuota } from '../src/providers.js';
+import { CLAUDE_OAUTH_USAGE_URL, codexRefreshFailureCode, codexRefreshFailureDetail, ensureProviderCredentials, refreshProviderCredentials, refreshQuota } from '../src/providers.js';
 
 test('classifies invalidated Codex refresh tokens as requiring reauthentication', () => {
   assert.equal(codexRefreshFailureCode({ providerBody: { error: { code: 'refresh_token_invalidated' } } }), 'reauth_required');
@@ -176,4 +176,71 @@ test('refreshes Compass project quota with the gateway token', async () => {
   assert.equal(quota.remainingPercent, 80);
   assert.equal(request.url, 'https://compass.example/v1/open_project/detail/hello%20world');
   assert.equal(request.options.headers.authorization, 'Bearer gateway');
+});
+
+test('ensureProviderCredentials skips coordinateRefresh when OAuth tokens are not due', async () => {
+  const futureExpiry = new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString();
+  for (const type of ['codex', 'claude']) {
+    let coordinatorCalls = 0;
+    const upstream = { id: `${type}-not-due`, type, accessTokenExpiresAt: futureExpiry };
+    const credentials = { accessToken: `${type}-valid-token`, refreshToken: `${type}-refresh` };
+    Object.defineProperties(credentials, {
+      coordinateRefresh: {
+        value: async (task) => {
+          coordinatorCalls += 1;
+          return { executed: true, value: await task() };
+        },
+        enumerable: false,
+        configurable: true
+      },
+      reloadCredentials: { value: () => ({ ...credentials }), enumerable: false, configurable: true },
+      reloadUpstream: { value: () => ({ ...upstream }), enumerable: false, configurable: true }
+    });
+    const refreshed = await ensureProviderCredentials(upstream, credentials, {
+      fetchImpl: async () => { throw new Error('must not fetch'); }
+    });
+    assert.equal(refreshed, false);
+    assert.equal(coordinatorCalls, 0, `${type} must not acquire refresh coordination lock when token is not due`);
+  }
+});
+
+test('ensureProviderCredentials and refreshProviderCredentials still coordinate when due or forced', async () => {
+  let coordinatorCalls = 0;
+  let refreshCalls = 0;
+  const fetchImpl = async (url) => {
+    if (url === 'https://auth.openai.com/oauth/token') {
+      refreshCalls += 1;
+      return new Response(JSON.stringify({ access_token: `access-${refreshCalls}`, refresh_token: `refresh-${refreshCalls}`, expires_in: 3600 }), { status: 200 });
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+  const upstream = { id: 'codex-coordinated', type: 'codex', accessTokenExpiresAt: new Date(Date.now() - 1_000).toISOString() };
+  const credentials = { accessToken: 'old-access', refreshToken: 'old-refresh' };
+  const attachCoordinator = (target) => Object.defineProperties(target, {
+    coordinateRefresh: {
+      value: async (task) => {
+        coordinatorCalls += 1;
+        return { executed: true, value: await task() };
+      },
+      enumerable: false,
+      configurable: true
+    },
+    reloadCredentials: { value: () => ({ ...credentials }), enumerable: false, configurable: true },
+    reloadUpstream: { value: () => ({ ...upstream }), enumerable: false, configurable: true }
+  });
+  attachCoordinator(credentials);
+
+  assert.equal(await ensureProviderCredentials(upstream, credentials, { fetchImpl }), true);
+  assert.equal(coordinatorCalls, 1);
+  assert.equal(refreshCalls, 1);
+  assert.equal(credentials.accessToken, 'access-1');
+
+  // Now token is fresh: ensureProviderCredentials skips coordination, while forced refresh still coordinates.
+  attachCoordinator(credentials);
+  assert.equal(await ensureProviderCredentials(upstream, credentials, { fetchImpl }), false);
+  assert.equal(coordinatorCalls, 1);
+  assert.equal(await refreshProviderCredentials(upstream, credentials, { fetchImpl }), true);
+  assert.equal(coordinatorCalls, 2);
+  assert.equal(refreshCalls, 2);
+  assert.equal(credentials.accessToken, 'access-2');
 });

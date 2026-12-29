@@ -301,12 +301,12 @@ function claudeQuotaRateLimitError(retryAfter = null, retryAfterEstimated = fals
 }
 
 async function refreshCodexCredentials(upstream, credentials, fetchImpl, saveCredentials, force = false) {
+  if (!force && !tokenRefreshDue(upstream, credentials)) return false;
   if (credentials.coordinateRefresh && !credentials.refreshCoordinationActive) return coordinateCredentialRefresh(upstream, credentials, (current, currentCredentials) => refreshCodexCredentials(current, currentCredentials, fetchImpl, saveCredentials, force));
   if (!credentials.refreshToken) {
-    if (force || tokenRefreshDue(upstream, credentials)) credentials.onTokenRefreshFailure?.({ providerBody: { error: 'invalid_refresh_token' } });
+    credentials.onTokenRefreshFailure?.({ providerBody: { error: 'invalid_refresh_token' } });
     return false;
   }
-  if (!force && !tokenRefreshDue(upstream, credentials)) return false;
   const key = upstream.id || upstream.accountId || credentials.refreshToken;
   let refresh = tokenRefreshes.get(key);
   if (!refresh) {
@@ -342,12 +342,12 @@ async function refreshCodexCredentials(upstream, credentials, fetchImpl, saveCre
 }
 
 async function refreshClaudeCredentials(upstream, credentials, fetchImpl, saveCredentials, force = false) {
+  if (!force && !tokenRefreshDue(upstream, credentials)) return false;
   if (credentials.coordinateRefresh && !credentials.refreshCoordinationActive) return coordinateCredentialRefresh(upstream, credentials, (current, currentCredentials) => refreshClaudeCredentials(current, currentCredentials, fetchImpl, saveCredentials, force));
   if (!credentials.refreshToken) {
-    if (force || tokenRefreshDue(upstream, credentials)) credentials.onTokenRefreshFailure?.({ providerBody: { error: 'invalid_refresh_token' } });
+    credentials.onTokenRefreshFailure?.({ providerBody: { error: 'invalid_refresh_token' } });
     return false;
   }
-  if (!force && !tokenRefreshDue(upstream, credentials)) return false;
   const key = upstream.id || credentials.refreshToken;
   let refresh = tokenRefreshes.get(`claude:${key}`);
   if (!refresh) {
