@@ -1,18 +1,116 @@
+import { Worker } from 'node:worker_threads';
 import { HttpError } from './http-ingress.js';
 import { countTokens as countO200kTokens } from 'gpt-tokenizer';
 
-// This mirrors CLIProxyAPI's CountClaudeInputTokens path. It is intentionally
-// content-based rather than JSON-size-based: Claude's local fallback counts
-// textual and structured tool input while excluding binary media and request
-// control fields.
-export function countClaudeInputTokens(payload) {
+const WORKER_TEXT_THRESHOLD = 16_384;
+const WORKER_POOL_SIZE = 2;
+const WORKER_URL = new URL('./claude-input-tokens-worker.js', import.meta.url);
+
+const workerPool = [];
+let nextRequestId = 1;
+
+function extractClaudeInputTokenText(payload) {
   const root = parseTokenCountPayload(payload);
   const segments = [];
   collectSystem(root.system, segments);
   collectMessages(root.messages, segments);
   collectTools(root.tools, segments);
   collectToolChoice(root.tool_choice, segments);
-  return countO200kTokens(segments.join('\n'));
+  return segments.join('\n');
+}
+
+function createWorkerSlot() {
+  const worker = new Worker(WORKER_URL);
+  worker.unref();
+  const slot = { worker, pending: new Map(), closed: false };
+  const releasePending = (fallbackToInline) => {
+    if (slot.closed) return;
+    slot.closed = true;
+    const index = workerPool.indexOf(slot);
+    if (index >= 0) workerPool.splice(index, 1);
+    for (const entry of slot.pending.values()) {
+      if (fallbackToInline) {
+        try {
+          entry.resolve(countO200kTokens(entry.text));
+        } catch (error) {
+          entry.reject(error);
+        }
+      } else {
+        entry.reject(new Error('Claude token count worker closed'));
+      }
+    }
+    slot.pending.clear();
+  };
+  worker.on('message', ({ id, tokens, error }) => {
+    const entry = slot.pending.get(id);
+    if (!entry) return;
+    slot.pending.delete(id);
+    if (slot.pending.size === 0) worker.unref();
+    if (error) {
+      try {
+        entry.resolve(countO200kTokens(entry.text));
+      } catch (fallbackError) {
+        entry.reject(fallbackError);
+      }
+    } else {
+      entry.resolve(tokens);
+    }
+  });
+  worker.on('error', () => releasePending(true));
+  worker.on('exit', () => releasePending(true));
+  workerPool.push(slot);
+  return slot;
+}
+
+function acquireWorkerSlot() {
+  let best = null;
+  for (const slot of workerPool) {
+    if (slot.closed) continue;
+    if (!best || slot.pending.size < best.pending.size) best = slot;
+  }
+  if ((!best || best.pending.size > 0) && workerPool.length < WORKER_POOL_SIZE) {
+    return createWorkerSlot();
+  }
+  return best || createWorkerSlot();
+}
+
+function countO200kTokensInWorker(text) {
+  let slot;
+  try {
+    slot = acquireWorkerSlot();
+  } catch {
+    return Promise.resolve(countO200kTokens(text));
+  }
+  return new Promise((resolve, reject) => {
+    const id = nextRequestId++;
+    if (slot.pending.size === 0) slot.worker.ref();
+    slot.pending.set(id, { text, resolve, reject });
+    try {
+      slot.worker.postMessage({ id, text });
+    } catch {
+      slot.pending.delete(id);
+      if (slot.pending.size === 0) slot.worker.unref();
+      try {
+        resolve(countO200kTokens(text));
+      } catch (fallbackError) {
+        reject(fallbackError);
+      }
+    }
+  });
+}
+
+// This mirrors CLIProxyAPI's CountClaudeInputTokens path. It is intentionally
+// content-based rather than JSON-size-based: Claude's local fallback counts
+// textual and structured tool input while excluding binary media and request
+// control fields.
+export function countClaudeInputTokens(payload) {
+  return countO200kTokens(extractClaudeInputTokenText(payload));
+}
+
+export async function countClaudeInputTokensAsync(payload, { workerThreshold = WORKER_TEXT_THRESHOLD } = {}) {
+  const text = extractClaudeInputTokenText(payload);
+  if (text.length <= workerThreshold) return countO200kTokens(text);
+  return countO200kTokensInWorker(text);
 }
 
 function parseTokenCountPayload(payload) {

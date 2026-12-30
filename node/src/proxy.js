@@ -53,7 +53,7 @@ import { claudeDiagnosticsState, claudeModelAlias, claudeRequestHeaders, claudeR
 import { captureClaudeThinkingReplayResponse } from './claude-thinking-replay.js';
 import { claudeProxyDispatcher } from './claude-transport.js';
 import { decodeClaudeResponse } from './upstream-response.js';
-import { countClaudeInputTokens } from './claude-input-tokens.js';
+import { countClaudeInputTokensAsync } from './claude-input-tokens.js';
 import {
   codexGatewayOptions,
   prepareCodexMultiAgentRequest,
@@ -1135,10 +1135,10 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
       if (localTokenCount && enforceSpendingCap) assertUpstreamSpendingCap(store, upstream.id);
       if (!localTokenCount) await ensureClaudeCredentialIdentity({ upstream, credentials, store, fetchImpl });
       request = localTokenCount && upstream.type === 'compass'
-        ? { body: JSON.stringify(prepareClaudeLocalCountTokensBody({ body: payload })) }
+        ? { body: prepareClaudeLocalCountTokensBody({ body: payload }) }
         : buildRequest(upstream, sourcePath, payload, req, credentials, path, codexPayload, compatibility, claudeConfig, store, codexOptions);
       response = localTokenCount
-        ? new Response(JSON.stringify({ input_tokens: countClaudeInputTokens(request.body) }), { status: 200, headers: { 'content-type': 'application/json' } })
+        ? new Response(JSON.stringify({ input_tokens: await countClaudeInputTokensAsync(request.body) }), { status: 200, headers: { 'content-type': 'application/json' } })
         : await requestUpstream(request, fetchImpl, { req, res }, upstreamDeadlines, upstream.type === 'codex' ? codexHostHealth : null, {
           store,
           upstreamId: upstream.id,

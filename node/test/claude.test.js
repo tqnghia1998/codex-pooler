@@ -13,7 +13,7 @@ import { claudeMetadataModelExcluded, createUpstream, parseClaudeAuthJson } from
 import { CLAUDE_OAUTH_PROFILE_URL, CLAUDE_OAUTH_TOKEN_URL } from '../src/providers.js';
 import { claudeModelAlias, claudeRequestedBetas, claudeRequestHeaders, claudeSessionIdForRequest, ensureClaudeCredentialIdentity, forgetClaudeThinkingReplay, prepareClaudeRequestBody, prepareClaudeThinkingReplayRequest, recordClaudeThinkingReplay, signClaudeOAuthBody } from '../src/claude-protocol.js';
 import { captureClaudeThinkingReplayResponse } from '../src/claude-thinking-replay.js';
-import { countClaudeInputTokens } from '../src/claude-input-tokens.js';
+import { countClaudeInputTokens, countClaudeInputTokensAsync } from '../src/claude-input-tokens.js';
 import { applyClaudeRequestScopedAction, claudeCoolingDisabled, claudeRequestRetryLimit, classifyHttpResponse, classifySseEvent } from '../src/upstream-outcomes.js';
 import { decodeClaudeResponse } from '../src/upstream-response.js';
 
@@ -1388,6 +1388,16 @@ test('uses CPA’s O200k local count_tokens fallback for custom Claude origins',
     assert.deepEqual(await response.json(), { input_tokens: 22 });
     assert.equal(upstreamCalls, 0);
     assert.equal(countClaudeInputTokens(body), 22);
+    assert.equal(await countClaudeInputTokensAsync(body), 22);
+
+    const largeBody = {
+      model: 'claude-sonnet-4-6',
+      messages: [{ role: 'user', content: 'QuotaHub token offload verification paragraph. '.repeat(600) }]
+    };
+    const expectedLarge = countClaudeInputTokens(largeBody);
+    assert.equal(await countClaudeInputTokensAsync(largeBody), expectedLarge);
+    assert.equal(await countClaudeInputTokensAsync(largeBody, { workerThreshold: 0 }), expectedLarge);
+    await assert.rejects(() => countClaudeInputTokensAsync({ messages: [] }), /non-empty array/);
   } finally {
     await close(server);
     rmSync(dir, { recursive: true, force: true });
