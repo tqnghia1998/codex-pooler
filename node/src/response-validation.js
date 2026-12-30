@@ -3,7 +3,7 @@ const CODES = new Set([
   'missing_required_parameter', 'invalid_type', 'string_above_max_length',
   'string_below_min_length', 'array_above_max_length', 'empty_array',
   'unknown_parameter', 'invalid_parameter', 'invalid_image_format',
-  'invalid_image_url', 'image_parse_error'
+  'invalid_image_url', 'image_parse_error', 'invalid_schema', 'invalid_json'
 ]);
 
 const SAFE_ERROR_TYPES = new Set([
@@ -23,7 +23,17 @@ const STREAM_REQUIRED_TEXT = /stream must be set to true|streaming is required/i
 const STORE_FALSE_TEXT = /store must be set to false/i;
 const SESSION_INVALID_TEXT = /conversation.*not found|session.*expired|turn.*invalid|state.*expired/i;
 const PERMISSION_PLAN_TEXT = /not entitled|subscription|upgrade your plan|access denied|not authorized|not allowed/i;
-const SCHEMA_VALIDATION_TEXT = /invalid json|schema|validation|missing required|unsupported parameter|unknown parameter|invalid type|invalid value/i;
+const FUNCTION_SCHEMA_TEXT = /invalid schema for function/i;
+const RESPONSE_FORMAT_SCHEMA_TEXT = /invalid schema for response_format|json_schema/i;
+const GENERIC_SCHEMA_TEXT = /\bschema\b/i;
+const INVALID_JSON_TEXT = /invalid json|could not parse the json|json parse|unexpected token|malformed json/i;
+const MISSING_REQUIRED_TEXT = /missing required/i;
+const UNSUPPORTED_PARAM_TEXT = /unsupported parameter/i;
+const UNKNOWN_PARAM_TEXT = /unknown parameter/i;
+const INVALID_TYPE_TEXT = /invalid type/i;
+const UNSUPPORTED_VALUE_TEXT = /unsupported value/i;
+const INVALID_VALUE_TEXT = /invalid value/i;
+const VALIDATION_OTHER_TEXT = /\bvalidation\b/i;
 
 export function validValidationParam(value) {
   return typeof value === 'string' && value.length <= 160
@@ -68,7 +78,7 @@ function errorShape(body, bytes = null) {
 export function classifyCallerErrorCategory(body, bytes = null, path = '/v1/responses') {
   const shape = errorShape(body, bytes);
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return { category: shape, shape, upstreamCode: null, errorType: null };
+    return { category: shape, shape, upstreamCode: null, errorType: null, param: null };
   }
   const source = errorSourceObject(body);
   const rawCode = typeof source?.code === 'string' || typeof source?.code === 'number'
@@ -78,73 +88,83 @@ export function classifyCallerErrorCategory(body, bytes = null, path = '/v1/resp
       : '';
   const rawType = typeof source?.type === 'string' ? source.type : '';
   const errorType = SAFE_ERROR_TYPES.has(rawType) ? rawType : null;
+  const sourceParam = validValidationParam(source?.param)
+    ? source.param
+    : validValidationParam(body.param)
+      ? body.param
+      : null;
   const validation = responseValidationError(body, path);
   if (validation) {
-    return { category: `validation:${validation.code}`, shape, upstreamCode: validation.code, errorType };
+    return {
+      category: `validation:${validation.code}`,
+      shape,
+      upstreamCode: validation.code,
+      errorType,
+      param: validation.param || sourceParam
+    };
   }
   const text = boundedErrorText(body);
+  const make = (category, upstreamCode = category) => ({
+    category, shape, upstreamCode, errorType, param: sourceParam
+  });
   if (rawCode === 'model_not_found' || rawType === 'model_not_found'
     || (rawType === 'invalid_request_error' && source?.param === 'model')
     || (text && MODEL_NOT_FOUND_TEXT.test(text))) {
-    return { category: 'model_not_found', shape, upstreamCode: 'model_not_found', errorType };
+    return make('model_not_found');
   }
   if (rawCode === 'previous_response_not_found' || (text && PREVIOUS_RESPONSE_TEXT.test(text))) {
-    return { category: 'previous_response_not_found', shape, upstreamCode: 'previous_response_not_found', errorType };
+    return make('previous_response_not_found');
   }
   if (rawCode === 'context_length_exceeded' || (text && CONTEXT_LENGTH_TEXT.test(text))) {
-    return { category: 'context_length_exceeded', shape, upstreamCode: 'context_length_exceeded', errorType };
+    return make('context_length_exceeded');
   }
   if (rawCode === 'content_policy_violation' || rawCode === 'invalid_prompt' || (text && CONTENT_POLICY_TEXT.test(text))) {
     const code = rawCode === 'invalid_prompt' ? 'invalid_prompt' : 'content_policy_violation';
-    return { category: code, shape, upstreamCode: code, errorType };
+    return make(code);
   }
-  if (text && INSTRUCTIONS_REQUIRED_TEXT.test(text)) {
-    return { category: 'instructions_required', shape, upstreamCode: 'instructions_required', errorType };
+  if (text && INSTRUCTIONS_REQUIRED_TEXT.test(text)) return make('instructions_required');
+  if (text && TOOL_CALL_MISMATCH_TEXT.test(text)) return make('tool_call_mismatch');
+  if (text && ENCRYPTED_CONTENT_TEXT.test(text)) return make('encrypted_content_invalid');
+  if (text && IMAGE_ERROR_TEXT.test(text)) return make('invalid_image', 'invalid_image_format');
+  if (text && STREAM_REQUIRED_TEXT.test(text)) return make('stream_required');
+  if (text && STORE_FALSE_TEXT.test(text)) return make('store_must_be_false');
+  if (rawCode === '400001') return make('ais_400001');
+  if (text && SESSION_INVALID_TEXT.test(text)) return make('session_invalid');
+  if (text && PERMISSION_PLAN_TEXT.test(text)) return make('permission_or_plan', 'upstream_permission_denied');
+  if (text) {
+    if (FUNCTION_SCHEMA_TEXT.test(text)) return make('invalid_function_schema');
+    if (RESPONSE_FORMAT_SCHEMA_TEXT.test(text)) return make('invalid_response_format_schema');
+    if (GENERIC_SCHEMA_TEXT.test(text)) return make('invalid_schema');
+    if (INVALID_JSON_TEXT.test(text)) return make('invalid_json');
+    if (MISSING_REQUIRED_TEXT.test(text)) return make('missing_required', 'missing_required_parameter');
+    if (UNSUPPORTED_PARAM_TEXT.test(text)) return make('unsupported_parameter');
+    if (UNKNOWN_PARAM_TEXT.test(text)) return make('unknown_parameter');
+    if (INVALID_TYPE_TEXT.test(text)) return make('invalid_type');
+    if (UNSUPPORTED_VALUE_TEXT.test(text)) return make('unsupported_value');
+    if (INVALID_VALUE_TEXT.test(text)) return make('invalid_value');
+    if (VALIDATION_OTHER_TEXT.test(text)) return make('validation_other');
   }
-  if (text && TOOL_CALL_MISMATCH_TEXT.test(text)) {
-    return { category: 'tool_call_mismatch', shape, upstreamCode: 'tool_call_mismatch', errorType };
-  }
-  if (text && ENCRYPTED_CONTENT_TEXT.test(text)) {
-    return { category: 'encrypted_content_invalid', shape, upstreamCode: 'encrypted_content_invalid', errorType };
-  }
-  if (text && IMAGE_ERROR_TEXT.test(text)) {
-    return { category: 'invalid_image', shape, upstreamCode: 'invalid_image_format', errorType };
-  }
-  if (text && STREAM_REQUIRED_TEXT.test(text)) {
-    return { category: 'stream_required', shape, upstreamCode: 'stream_required', errorType };
-  }
-  if (text && STORE_FALSE_TEXT.test(text)) {
-    return { category: 'store_must_be_false', shape, upstreamCode: 'store_must_be_false', errorType };
-  }
-  if (rawCode === '400001') {
-    return { category: 'ais_400001', shape, upstreamCode: 'ais_400001', errorType };
-  }
-  if (text && SESSION_INVALID_TEXT.test(text)) {
-    return { category: 'session_invalid', shape, upstreamCode: 'session_invalid', errorType };
-  }
-  if (text && PERMISSION_PLAN_TEXT.test(text)) {
-    return { category: 'permission_or_plan', shape, upstreamCode: 'upstream_permission_denied', errorType };
-  }
-  if (text && SCHEMA_VALIDATION_TEXT.test(text)) {
-    return { category: 'invalid_schema', shape, upstreamCode: 'invalid_request_error', errorType };
+  if (/^\d{3,8}$/.test(rawCode)) {
+    return make(`code_${rawCode}`, 'ais_invalid_request');
   }
   if (errorType === 'invalid_request_error') {
-    return { category: 'invalid_request_other', shape, upstreamCode: 'invalid_request_error', errorType };
+    return make('invalid_request_other', 'invalid_request_error');
   }
   const fallback = shape === 'detail' ? 'detail_other' : `${shape}_other`;
-  return { category: fallback, shape, upstreamCode: fallback, errorType };
+  return make(fallback);
 }
 
 export function responseValidationError(body, path = '/v1/responses') {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const source = body.error || body.response?.error;
   if ((!source && typeof body.detail !== 'string') || Buffer.byteLength(JSON.stringify(source || body.detail)) > 64 * 1024) return null;
-  const reading = readRefusalMessage(source?.message ?? body.detail);
+  const rawMessage = source?.message ?? body.detail;
+  const reading = readRefusalMessage(rawMessage);
   const code = CODES.has(source?.code) ? source.code : reading?.code;
   if (!code || source?.type && source.type !== 'invalid_request_error') return null;
   const rawParam = validValidationParam(source?.param) ? source.param : reading?.param;
   const param = rawParam ? mapChatParam(rawParam, path) : null;
-  const supported = ['unsupported_value', 'invalid_value'].includes(code) ? supportedValues(source?.message) : null;
+  const supported = ['unsupported_value', 'invalid_value'].includes(code) ? supportedValues(rawMessage) : null;
   return {
     type: 'invalid_request_error', code, param,
     message: `upstream rejected${param ? ` parameter ${param}` : ' the request'} (${code})${supported ? `; supported values: ${supported.join(', ')}` : ''}`
@@ -245,11 +265,16 @@ function readRefusalMessage(message) {
     const code = { invalid_enum_value: 'invalid_value', invalid_type: 'invalid_type', unknown_parameter: 'unknown_parameter', missing_required_parameter: 'missing_required_parameter', string_above_max_length: 'string_above_max_length' }[bracket[2]];
     return code && validValidationParam(bracket[1]) ? { code, param: bracket[1] } : null;
   }
-  if (!message.startsWith('Invalid response.create payload: ')) return null;
-  const inner = message.slice('Invalid response.create payload: '.length);
+  const inner = message.startsWith('Invalid response.create payload: ')
+    ? message.slice('Invalid response.create payload: '.length)
+    : message;
   if (inner.startsWith("Invalid value: '")) return { code: 'invalid_value', param: null };
+  if (inner.startsWith("Unsupported value: '")) return { code: 'unsupported_value', param: null };
+  if (/^Invalid schema for (?:function|response_format)\b/i.test(inner)) return { code: 'invalid_schema', param: null };
+  if (/^(?:Invalid JSON\b|We could not parse the JSON body\b)/i.test(inner)) return { code: 'invalid_json', param: null };
   for (const [pattern, code] of [
     [/^Invalid type for '([^']{1,200})': /, 'invalid_type'],
+    [/^Invalid value for '([^']{1,200})': /, 'invalid_value'],
     [/^Missing required parameter: '([^']{1,200})'\.?$/, 'missing_required_parameter'],
     [/^Unknown parameter: '([^']{1,200})'\.?$/, 'unknown_parameter'],
     [/^Invalid '([^']{1,200})': string too long\. /, 'string_above_max_length']

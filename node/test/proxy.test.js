@@ -3192,6 +3192,59 @@ test('returns sanitized 4xx instead of 502 for Compass/AIS 403 and structured ca
     assert.equal(JSON.stringify(result.body).includes('private-id'), false);
     assert.ok(warnings.at(-1)?.includes('category=context_length_exceeded'));
     assert.ok(warnings.at(-1)?.includes('shape=detail'));
+    assert.ok(warnings.at(-1)?.includes('model=gpt-6.1-sol'));
+
+    // 8. Unprefixed OpenAI invalid_request_error messages parse param + code without leaking text, and log model + param
+    responseSpec = {
+      status: 400,
+      body: {
+        error: {
+          type: 'invalid_request_error',
+          param: 'tools[0].parameters',
+          message: "Invalid schema for function 'private_fn': missing additionalProperties"
+        }
+      }
+    };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.3-astra', input: 'hi' });
+    assert.equal(result.response.status, 400);
+    assert.deepEqual(result.body.error, {
+      type: 'invalid_request_error',
+      code: 'invalid_schema',
+      param: 'tools[0].parameters',
+      message: 'upstream rejected parameter tools[0].parameters (invalid_schema)'
+    });
+    assert.equal(JSON.stringify(result.body).includes('private_fn'), false);
+    assert.ok(warnings.at(-1)?.includes('model=gpt-6.3-astra'));
+    assert.ok(warnings.at(-1)?.includes('param=tools[0].parameters'));
+    assert.ok(warnings.at(-1)?.includes('category=validation:invalid_schema'));
+    assert.equal(warnings.at(-1)?.includes('private_fn'), false);
+
+    responseSpec = {
+      status: 400,
+      body: {
+        error: {
+          type: 'invalid_request_error',
+          param: 'reasoning.effort',
+          message: "Unsupported value: 'xhigh' is not supported with this model. Supported values are: 'low', 'medium', and 'high'."
+        }
+      }
+    };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.3-astra', input: 'hi' });
+    assert.equal(result.response.status, 400);
+    assert.deepEqual(result.body.error, {
+      type: 'invalid_request_error',
+      code: 'unsupported_value',
+      param: 'reasoning.effort',
+      message: 'upstream rejected parameter reasoning.effort (unsupported_value); supported values: low, medium, high'
+    });
+    assert.ok(warnings.at(-1)?.includes('param=reasoning.effort'));
+
+    // 9. Unrecognized numeric AIS error code logs safe code_NNNNNN category
+    responseSpec = { status: 400, body: { code: 400009, message: 'private AIS numeric error' } };
+    result = await request(base, '/v1/messages', { model: 'claude-sonnet-4-6', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(result.response.status, 400);
+    assert.ok(warnings.at(-1)?.includes('category=code_400009'));
+    assert.equal(warnings.at(-1)?.includes('private'), false);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

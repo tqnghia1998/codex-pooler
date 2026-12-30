@@ -407,6 +407,7 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
     logUpstreamHttpFailure(logger, {
       upstream,
       path: sourcePath,
+      model: dispatchPayload?.model,
       upstreamStatus: response.status,
       publicStatus,
       outcome,
@@ -2723,16 +2724,17 @@ function logProxyFailure(logger, stage, upstreamId, error) {
   logger?.warn?.(`proxy ${stage} failed for upstream ${upstreamId}: ${error?.name || 'Error'}`);
 }
 
-function logUpstreamHttpFailure(logger, { upstream, path, upstreamStatus, publicStatus, outcome, callerDiag = null, errorCode }) {
+function logUpstreamHttpFailure(logger, { upstream, path, model = null, upstreamStatus, publicStatus, outcome, callerDiag = null, errorCode }) {
   if (!logger?.warn) return;
   const provider = upstream?.quotaSource ? `${upstream.type}/${upstream.quotaSource}` : (upstream?.type || 'unknown');
+  const safeModel = typeof model === 'string' && /^[A-Za-z0-9_.:/-]{1,100}$/.test(model) ? `, model=${model}` : '';
   const rawCode = typeof outcome?.errorCode === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(outcome.errorCode) ? outcome.errorCode : '';
   const outcomeDetail = rawCode ? `${outcome?.class || 'unknown'}/${rawCode}` : (outcome?.class || 'unknown');
   const categoryPart = callerDiag?.category
-    ? `, category=${callerDiag.category}, shape=${callerDiag.shape || 'unknown'}${callerDiag.errorType ? `, errorType=${callerDiag.errorType}` : ''}`
+    ? `, category=${callerDiag.category}${callerDiag.param ? `, param=${callerDiag.param}` : ''}, shape=${callerDiag.shape || 'unknown'}${callerDiag.errorType ? `, errorType=${callerDiag.errorType}` : ''}`
     : '';
   logger.warn(
-    `proxy upstream error for upstream ${upstream?.id || 'unknown'} (${provider}, route=${path || 'unknown'}, upstreamStatus=${upstreamStatus}, publicStatus=${publicStatus}, outcome=${outcomeDetail}${categoryPart}, code=${errorCode || 'unknown'})`
+    `proxy upstream error for upstream ${upstream?.id || 'unknown'} (${provider}, route=${path || 'unknown'}${safeModel}, upstreamStatus=${upstreamStatus}, publicStatus=${publicStatus}, outcome=${outcomeDetail}${categoryPart}, code=${errorCode || 'unknown'})`
   );
 }
 
