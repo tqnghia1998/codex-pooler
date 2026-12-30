@@ -3245,6 +3245,71 @@ test('returns sanitized 4xx instead of 502 for Compass/AIS 403 and structured ca
     assert.equal(result.response.status, 400);
     assert.ok(warnings.at(-1)?.includes('category=code_400009'));
     assert.equal(warnings.at(-1)?.includes('private'), false);
+
+    // 10. Compass/AIS non-OpenAI 404 returns sanitized 404 model_not_found (never 502)
+    responseSpec = { status: 404, body: { code: 'NOT_FOUND', message: 'private compass model 404' } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.2-sol', input: 'hi' });
+    assert.equal(result.response.status, 404);
+    assert.equal(result.body.error.code, 'model_not_found');
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fails over from Compass/AIS 404 to next candidate and sanitizes unmapped Codex 404', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-compass-404-failover-'));
+  const store = new Store(dir);
+  const ais1 = store.create({ type: 'compass', quotaSource: 'ais', projectId: 'ais-404-first', projectKey: 'secret-ais-1' });
+  const ais2 = store.create({ type: 'compass', quotaSource: 'ais', projectId: 'ais-404-second', projectKey: 'secret-ais-2' });
+  const codex = store.create(codexInput({ email: 'codex-404@example.com', accountId: 'codex-404' }));
+  store.setCap(ais1.id, { capDollars: 100 });
+  store.setCap(ais2.id, { capDollars: 100 });
+  store.setCap(codex.id, { capDollars: 100 });
+  store.setPriorityList([ais1.id, ais2.id]);
+  const calledKeys = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => void proxyRequest({
+      req, res, path: new URL(req.url, 'http://localhost').pathname,
+      payload: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+      store, apiKey: null,
+      fetchImpl: async (url, options) => {
+        const host = new URL(url).hostname;
+        const authHeader = String(options?.headers?.authorization || '');
+        calledKeys.push(`${host}:${authHeader}`);
+        if (authHeader.includes('secret-ais-1')) {
+          return new Response(JSON.stringify({ code: 'NOT_FOUND', message: 'private AIS 404' }), {
+            status: 404, headers: { 'content-type': 'application/json' }
+          });
+        }
+        if (authHeader.includes('secret-ais-2')) {
+          return new Response(JSON.stringify({ id: 'resp_ais2_ok', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1 } }), {
+            status: 200, headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response(JSON.stringify({ error: { type: 'not_found_error', message: 'private codex resource missing' } }), {
+          status: 404, headers: { 'content-type': 'application/json' }
+        });
+      }
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const ok = await request(base, '/v1/responses', { model: 'gpt-6.2-sol', input: 'hi' }, { 'x-upstream-type': 'compass' });
+    assert.equal(ok.response.status, 200);
+    assert.equal(ok.body.id, 'resp_ais2_ok');
+    assert.ok(calledKeys.some((entry) => entry.includes('secret-ais-1')));
+    assert.ok(calledKeys.some((entry) => entry.includes('secret-ais-2')));
+
+    const missing = await request(base, '/v1/responses', { model: 'gpt-6.2-sol', input: 'hi' }, { 'x-upstream-type': 'codex' });
+    assert.equal(missing.response.status, 404);
+    assert.equal(missing.body.error.code, 'not_found');
+    assert.equal(JSON.stringify(missing.body).includes('private'), false);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

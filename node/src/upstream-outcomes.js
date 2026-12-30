@@ -57,6 +57,17 @@ export function classifyHttpResponse(response, structuredBody = null, { allowMis
       errorCode: structured.code || structured.type || 'rate_limit_error'
     };
   }
+  if (status === 404 && upstreamType === 'compass' && structured.code !== 'previous_response_not_found') {
+    return {
+      class: 'caller',
+      retryable: true,
+      modelNotFound: true,
+      status,
+      errorCode: structured.code || 'model_not_found',
+      errorType: structured.type,
+      errorParam: structured.param
+    };
+  }
   if (status === 403 && upstreamType === 'codex'
     && !['invalid_api_key', 'invalid_token', 'token_expired', 'authentication_error'].includes(structured.code)
     && structured.type !== 'authentication_error') {

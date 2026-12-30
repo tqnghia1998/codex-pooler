@@ -251,6 +251,14 @@ export function callerRejectionError(status, body, path = '/v1/responses', { all
       });
     }
   }
+  if (numericStatus === 404 && allowGenericBadRequest) {
+    return wrap(404, {
+      type: 'invalid_request_error',
+      code: 'not_found',
+      message: 'The requested resource was not found on the selected upstream',
+      param: null
+    });
+  }
   return null;
 }
 
