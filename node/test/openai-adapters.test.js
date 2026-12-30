@@ -440,6 +440,81 @@ test('validates and preserves Responses tools and strict local schemas', () => {
       text: { format: { type: 'json_schema', strict: true, schema } }
     }), { code: 'invalid_json_schema', param: 'text.format.schema' });
   }
+
+  const unionOpsSchema = {
+    type: 'object',
+    properties: {
+      ops: {
+        type: 'array',
+        items: {
+          anyOf: [
+            {
+              type: 'object',
+              properties: { op: { const: 'add' }, mode: { enum: ['fast', 'safe'] } },
+              required: ['op', 'mode'],
+              additionalProperties: false
+            },
+            { $ref: '#/$defs/removeOp' }
+          ]
+        }
+      },
+      variant: {
+        oneOf: [{ type: 'string' }, { type: 'null' }]
+      },
+      combined: {
+        allOf: [{ type: 'string' }]
+      }
+    },
+    required: ['ops', 'variant', 'combined'],
+    additionalProperties: false,
+    $defs: {
+      removeOp: {
+        type: 'object',
+        properties: { op: { const: 'remove' }, index: { type: 'integer' } },
+        required: ['op', 'index'],
+        additionalProperties: false
+      }
+    }
+  };
+  assert.deepEqual(adaptResponsesRequest({
+    model: 'gpt',
+    input: 'union ops',
+    text: { format: { type: 'json_schema', strict: true, schema: unionOpsSchema } }
+  }).text.format.schema, unionOpsSchema);
+
+  // Empty combinator, empty untyped object, or invalid nested branch still fail
+  assertAdapterError(() => adaptResponsesRequest({
+    model: 'gpt',
+    input: 'empty anyOf',
+    text: { format: { type: 'json_schema', strict: true, schema: {
+      type: 'object',
+      properties: { ops: { type: 'array', items: { anyOf: [] } } },
+      required: ['ops'],
+      additionalProperties: false
+    } } }
+  }), { code: 'invalid_json_schema', param: 'text.format.schema.properties.ops.items.anyOf' });
+
+  assertAdapterError(() => adaptResponsesRequest({
+    model: 'gpt',
+    input: 'empty item node',
+    text: { format: { type: 'json_schema', strict: true, schema: {
+      type: 'object',
+      properties: { ops: { type: 'array', items: {} } },
+      required: ['ops'],
+      additionalProperties: false
+    } } }
+  }), { code: 'invalid_json_schema', param: 'text.format.schema.properties.ops.items.type' });
+
+  assertAdapterError(() => adaptResponsesRequest({
+    model: 'gpt',
+    input: 'bad branch',
+    text: { format: { type: 'json_schema', strict: true, schema: {
+      type: 'object',
+      properties: { ops: { type: 'array', items: { anyOf: [{ type: 'object', properties: { a: { type: 'string' } }, required: ['a'] }] } } },
+      required: ['ops'],
+      additionalProperties: false
+    } } }
+  }), { code: 'invalid_json_schema', param: 'text.format.schema.properties.ops.items.anyOf.0' });
 });
 
 test('accepts only closed hosted-shell history replay shapes', () => {

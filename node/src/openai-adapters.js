@@ -922,8 +922,14 @@ function validateStrictSchema(schema, param, root = schema, refs = new Set()) {
     if (!plainObject(target)) invalid('strict json_schema $ref target could not be resolved', `${param}.$ref`, 'invalid_json_schema');
     return validateStrictSchema(target, param, root, new Set([...refs, schema.$ref]));
   }
-  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-  if (!types.length || types.some((type) => typeof type !== 'string' || !type)) invalid('strict json_schema type must be a string or a non-empty array of strings', `${param}.type`, 'invalid_json_schema');
+  const hasCombinator = ['anyOf', 'oneOf', 'allOf'].some((key) => schema[key] !== undefined);
+  const hasValueConstraint = (Array.isArray(schema.enum) && schema.enum.length > 0) || Object.hasOwn(schema, 'const');
+  const types = schema.type === undefined
+    ? []
+    : (Array.isArray(schema.type) ? schema.type : [schema.type]);
+  if (schema.type !== undefined || (!hasCombinator && !hasValueConstraint)) {
+    if (!types.length || types.some((type) => typeof type !== 'string' || !type)) invalid('strict json_schema type must be a string or a non-empty array of strings', `${param}.type`, 'invalid_json_schema');
+  }
   const objectSchema = types.includes('object') || schema.properties !== undefined || schema.required !== undefined || schema.additionalProperties !== undefined;
   if (objectSchema) {
     if (schema.additionalProperties !== false) invalid('strict json_schema object schemas must set additionalProperties to false', param, 'invalid_json_schema');
@@ -947,7 +953,7 @@ function validateStrictSchema(schema, param, root = schema, refs = new Set()) {
   }
   for (const key of ['anyOf', 'oneOf', 'allOf']) {
     if (schema[key] !== undefined) {
-      if (!Array.isArray(schema[key])) invalid(`strict json_schema ${key} must be an array of schemas`, `${param}.${key}`, 'invalid_json_schema');
+      if (!Array.isArray(schema[key]) || !schema[key].length) invalid(`strict json_schema ${key} must be a non-empty array of schemas`, `${param}.${key}`, 'invalid_json_schema');
       schema[key].forEach((child, index) => validateStrictSchema(child, `${param}.${key}.${index}`, root, refs));
     }
   }
