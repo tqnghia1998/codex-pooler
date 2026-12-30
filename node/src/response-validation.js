@@ -1,4 +1,10 @@
-const CODES = new Set(['unsupported_value', 'invalid_value', 'unsupported_parameter', 'missing_required_parameter', 'invalid_type', 'string_above_max_length', 'unknown_parameter', 'invalid_parameter']);
+const CODES = new Set([
+  'unsupported_value', 'invalid_value', 'unsupported_parameter',
+  'missing_required_parameter', 'invalid_type', 'string_above_max_length',
+  'string_below_min_length', 'array_above_max_length', 'empty_array',
+  'unknown_parameter', 'invalid_parameter', 'invalid_image_format',
+  'invalid_image_url', 'image_parse_error'
+]);
 
 export function validValidationParam(value) {
   return typeof value === 'string' && value.length <= 160
@@ -19,6 +25,66 @@ export function responseValidationError(body, path = '/v1/responses') {
     type: 'invalid_request_error', code, param,
     message: `upstream rejected${param ? ` parameter ${param}` : ' the request'} (${code})${supported ? `; supported values: ${supported.join(', ')}` : ''}`
   };
+}
+
+export function callerRejectionError(status, body, path = '/v1/responses') {
+  const numericStatus = Number(status);
+  if (![400, 404, 422].includes(numericStatus)) return null;
+  if (numericStatus === 400 || numericStatus === 422) {
+    const validation = responseValidationError(body, path);
+    if (validation) return { status: numericStatus, error: validation };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const source = body.error || body.response?.error;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  if (Buffer.byteLength(JSON.stringify(source)) > 64 * 1024) return null;
+  const code = typeof source.code === 'string' ? source.code : '';
+  const type = typeof source.type === 'string' ? source.type : '';
+  if (code === 'model_not_found' || type === 'model_not_found' || (type === 'invalid_request_error' && source.param === 'model')) {
+    return {
+      status: 404,
+      error: {
+        type: 'invalid_request_error',
+        code: 'model_not_found',
+        message: 'The requested model is not available on the selected upstream',
+        param: 'model'
+      }
+    };
+  }
+  if (code === 'previous_response_not_found') {
+    return {
+      status: numericStatus === 404 ? 404 : 400,
+      error: {
+        type: 'invalid_request_error',
+        code: 'previous_response_not_found',
+        message: 'The referenced previous response was not found on the selected upstream',
+        param: 'previous_response_id'
+      }
+    };
+  }
+  if (code === 'context_length_exceeded') {
+    return {
+      status: 400,
+      error: {
+        type: 'invalid_request_error',
+        code: 'context_length_exceeded',
+        message: 'The request exceeds the upstream context length limit',
+        param: null
+      }
+    };
+  }
+  if (code === 'content_policy_violation' || code === 'invalid_prompt') {
+    return {
+      status: 400,
+      error: {
+        type: 'invalid_request_error',
+        code,
+        message: 'The request was rejected by upstream content policy',
+        param: null
+      }
+    };
+  }
+  return null;
 }
 
 function readRefusalMessage(message) {

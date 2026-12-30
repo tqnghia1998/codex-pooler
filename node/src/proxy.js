@@ -20,7 +20,7 @@ import { ensureProviderCredentials, refreshProviderCredentials } from './provide
 import { AdapterError, adaptChatRequest, adaptResponsesRequest, toolNamespaces, lowerNonStrictFunctionTools, validateToolOutputImages, withoutUserIdentifier } from './openai-adapters.js';
 import { codexHostUnavailable, pacingUnavailable, upstreamFailure } from './public-errors.js';
 import { DEFAULT_INGRESS_LIMITS, HttpError, hasDuplicateHost } from './http-ingress.js';
-import { responseValidationError } from './response-validation.js';
+import { callerRejectionError } from './response-validation.js';
 import { admissionPolicy, firewallAllowed, hostAllowed } from './admission.js';
 import { cheapestPricedModel, hasMeasuredUsage, extractUsage, mergeUsage, priceUsage, requestCacheWriteTtl } from './pricing.js';
 import { chatUsage, consumeSseChunk, createChatStreamState, createPublicResponsesState, createSseParserState, decodeSseBlock, failedIncompleteResponse, normalizeChatEvent, normalizePublicResponsesEvent, pendingSseBlock, quotaIncompleteReason, restoreToolCallNamespaces, retryableFirstSseEvent, splitSseBlocks } from './openai-streaming.js';
@@ -355,28 +355,58 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
   if (!response.ok) {
     finishNativeTurn(req.nativeTurnLease, 'failed');
     const errorBytes = await readBoundedResponse(response, 1024 * 1024, upstreamDeadlines);
+    const errorBody = parseJson(errorBytes);
     const policyError = policyErrorForRoute(errorBytes, path, sourcePath);
-    const outcome = classifyHttpResponse(response, parseJson(errorBytes), {
+    const outcome = classifyHttpResponse(response, errorBody, {
       allowMisalignmentPolicy: policyRoute(path, sourcePath),
-      upstreamType: upstream.type
+      upstreamType: upstream.type,
+      quotaSource: upstream.quotaSource
     });
+    const resolvedErrorCode = policyError?.code || failureCode || gatewayOutcomeCode(outcome);
     finalizeGatewayFailure(store, lifecycle, attemptId, {
-      errorCode: policyError?.code || failureCode || gatewayOutcomeCode(outcome),
+      errorCode: resolvedErrorCode,
       responseStatusCode: response.status
     });
     const validAnthropic = response.status >= 400 && response.status < 500 && ['compass', 'claude'].includes(upstream.type) && CLAUDE_MESSAGES_PATHS.has(sourcePath) && validAnthropicError(errorBytes);
-    const validationError = publicValidationError(response, errorBytes, path, sourcePath);
-    if (policyError) sendJson(res, response.status, { error: policyError });
-    else if (validationError) sendJson(res, response.status, { error: validationError });
-    else if (validAnthropic) writeResponse(res, response, errorBytes, responseOptions);
-    else if (response.status === 429) sendJson(res, 429, { error: nativeRateLimit || nativeRateLimitError(errorBytes, path) }, retryAfterHeader(response));
-    else if (response.status === 403 && outcome.class === 'caller' && upstream.type === 'codex') {
+    const callerError = publicCallerError(response, errorBytes, path, sourcePath);
+    const modelUnavailable = failureCode === 'upstream_model_unavailable' || outcome.modelNotFound;
+    let publicStatus = 502;
+    if (policyError) {
+      publicStatus = response.status;
+      sendJson(res, response.status, { error: policyError });
+    } else if (callerError) {
+      publicStatus = callerError.status;
+      sendJson(res, callerError.status, { error: callerError.error });
+    } else if (validAnthropic) {
+      publicStatus = response.status;
+      writeResponse(res, response, errorBytes, responseOptions);
+    } else if (response.status === 429) {
+      publicStatus = 429;
+      sendJson(res, 429, { error: nativeRateLimit || nativeRateLimitError(errorBytes, path) }, retryAfterHeader(response));
+    } else if (response.status === 403 && outcome.class === 'caller'
+      && (upstream.type === 'codex' || (upstream.type === 'compass' && errorBody && typeof errorBody === 'object' && !Array.isArray(errorBody)))) {
+      publicStatus = 403;
       sendJson(res, 403, { error: {
         type: 'permission_error', code: 'upstream_permission_denied',
         message: 'Upstream denied access to this request', param: null
       } });
+    } else if (modelUnavailable) {
+      publicStatus = 404;
+      sendJson(res, 404, { error: {
+        type: 'invalid_request_error', code: 'model_not_found',
+        message: 'The requested model is not available on any eligible upstream', param: 'model'
+      } });
+    } else {
+      sendFailure(res, retryAfterHeader(response));
     }
-    else sendFailure(res, retryAfterHeader(response));
+    logUpstreamHttpFailure(logger, {
+      upstream,
+      path: sourcePath,
+      upstreamStatus: response.status,
+      publicStatus,
+      outcome,
+      errorCode: resolvedErrorCode
+    });
     return;
   }
   const collectBody = async (collect) => {
@@ -1258,13 +1288,13 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
         };
         if (outcome.errorCode === MISALIGNMENT_POLICY_CODE) {
           store.settleUpstreamAttempt(upstream.id, admission, outcome);
-          releaseShareRequest(req, attemptId, outcome.errorCode);
+          releaseShareRequest(req, attemptId, outcome.errorCode, shareFailureDetails(upstream, response.status, outcome.errorCode));
           return { upstream, attemptId, startedAt, response, admission: null };
         }
         if (outcome.class === 'credential') {
           await readBoundedResponse(response, 1024 * 1024, upstreamDeadlines);
           store.settleUpstreamAttempt(upstream.id, admission, outcome);
-          releaseShareRequest(req, attemptId, gatewayOutcomeCode(outcome));
+          releaseShareRequest(req, attemptId, gatewayOutcomeCode(outcome), shareFailureDetails(upstream, response.status, outcome.errorCode));
           retryGatewayAttempt(store, lifecycle, attemptId, { errorCode: 'upstream_authentication_failed', responseStatusCode: response.status });
           terminalFailure = {
             upstream,
@@ -1421,7 +1451,7 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
       if (outcome.modelNotFound && upstream.type === 'codex') modelCatalog.markUnsupported(upstream.id, payload?.model);
       const errorBytes = await readBoundedResponse(response, 1024 * 1024, upstreamDeadlines);
       store.settleUpstreamAttempt(upstream.id, admission, outcome);
-      settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status);
+      settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status, outcome.errorCode);
       const failureCode = gatewayOutcomeCode(outcome);
       retryGatewayAttempt(store, lifecycle, attemptId, { errorCode: failureCode, responseStatusCode: response.status });
       terminalFailure = {
@@ -1436,7 +1466,7 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
       continue;
     }
     store.settleUpstreamAttempt(upstream.id, admission, outcome);
-    settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status);
+    settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status, outcome.errorCode);
     return { upstream, attemptId, startedAt, response, admission: null };
   }
   return terminalFailure;
@@ -2682,11 +2712,31 @@ function logProxyFailure(logger, stage, upstreamId, error) {
   logger?.warn?.(`proxy ${stage} failed for upstream ${upstreamId}: ${error?.name || 'Error'}`);
 }
 
+function logUpstreamHttpFailure(logger, { upstream, path, upstreamStatus, publicStatus, outcome, errorCode }) {
+  if (!logger?.warn) return;
+  const provider = upstream?.quotaSource ? `${upstream.type}/${upstream.quotaSource}` : (upstream?.type || 'unknown');
+  const rawCode = typeof outcome?.errorCode === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(outcome.errorCode) ? outcome.errorCode : '';
+  const outcomeDetail = rawCode ? `${outcome?.class || 'unknown'}/${rawCode}` : (outcome?.class || 'unknown');
+  logger.warn(
+    `proxy upstream error for upstream ${upstream?.id || 'unknown'} (${provider}, route=${path || 'unknown'}, upstreamStatus=${upstreamStatus}, publicStatus=${publicStatus}, outcome=${outcomeDetail}, code=${errorCode || 'unknown'})`
+  );
+}
+
+function shareFailureDetails(upstream, statusCode, upstreamCode = null) {
+  const details = {};
+  if (Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599) details.statusCode = statusCode;
+  if (typeof upstreamCode === 'string' && upstreamCode) details.upstreamCode = upstreamCode;
+  if (upstream?.type) details.upstreamType = upstream.type;
+  if (upstream?.quotaSource) details.quotaSource = upstream.quotaSource;
+  return Object.keys(details).length ? details : null;
+}
+
 function settleUsage(store, upstream, attemptId, startedAt, body, payload = {}, accounting = {}, lifecycle = null, responseStatusCode = null, failure = null) {
   const usage = body?.[COLLECTED_USAGE] || (body?.inputTokens !== undefined || body?.upstreamCostMicros !== undefined ? body : extractUsage(body));
   const settlement = usage?.upstreamCostMicros === undefined
     ? priceUsage([body?.model, body?.response?.model, payload?.model], usage, startedAt, payload?.service_tier, { cacheWriteTtl: requestCacheWriteTtl(payload) })
     : { settledCostMicros: usage.upstreamCostMicros, costSource: 'upstream_reported' };
+  const failureDetails = failure ? shareFailureDetails(upstream, responseStatusCode, failure.upstreamCode) : null;
   try {
     if (lifecycle) store.finalizeGatewayRequest({ requestId: lifecycle.id, attemptId, status: failure ? 'failed' : 'succeeded', errorCode: failure?.errorCode, termination: failure?.termination, responseStatusCode, usage, settledCostMicros: settlement?.settledCostMicros ?? null, costSource: settlement?.costSource ?? null });
     else {
@@ -2695,21 +2745,21 @@ function settleUsage(store, upstream, attemptId, startedAt, body, payload = {}, 
     }
     if (settlement) store.addSessionUsage(accounting.sessionId, upstream.id, settlement.settledCostMicros, accounting.scopeId, accounting.apiKeyId);
     if (settlement && accounting.shareSessionId) {
-      accounting.sharingStore?.settleSession(accounting.shareSessionId, attemptId, settlement.settledCostMicros, failure?.errorCode || null);
+      accounting.sharingStore?.settleSession(accounting.shareSessionId, attemptId, settlement.settledCostMicros, failure?.errorCode || null, failureDetails);
     } else if (accounting.shareSessionId) {
-      accounting.sharingStore?.releaseReservation(attemptId, failure?.errorCode || null);
+      accounting.sharingStore?.releaseReservation(attemptId, failure?.errorCode || null, failureDetails);
     }
   } catch {
-    if (accounting.shareSessionId) accounting.sharingStore?.releaseReservation(attemptId, 'accounting_failed');
+    if (accounting.shareSessionId) accounting.sharingStore?.releaseReservation(attemptId, 'accounting_failed', failureDetails);
     // Accounting must not replace a successful provider response.
   }
 }
 
-function settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, errorCode, responseStatusCode = 502) {
+function settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, errorCode, responseStatusCode = 502, upstreamCode = null) {
   const usage = body?.[COLLECTED_USAGE] || (body?.inputTokens !== undefined || body?.upstreamCostMicros !== undefined ? body : extractUsage(body));
   if (hasMeasuredUsage(usage)) {
-    settleUsage(store, upstream, attemptId, startedAt, usage, payload, requestAccounting(req), null, responseStatusCode, { errorCode });
-  } else releaseShareRequest(req, attemptId, errorCode);
+    settleUsage(store, upstream, attemptId, startedAt, usage, payload, requestAccounting(req), null, responseStatusCode, { errorCode, upstreamCode });
+  } else releaseShareRequest(req, attemptId, errorCode, shareFailureDetails(upstream, responseStatusCode, upstreamCode));
 }
 
 function retryGatewayAttempt(store, lifecycle, attemptId, details) {
@@ -4762,10 +4812,10 @@ function publicPolicyError(bytes, path, sourcePath) {
   return policyRoute(path, sourcePath) ? publicMisalignmentError(parseJson(bytes)) : null;
 }
 
-function publicValidationError(response, bytes, path, sourcePath) {
-  if (response.status !== 400 || (!['/v1/responses', '/v1/chat/completions'].includes(path) && !isBackendResponsesRoute(path))
+function publicCallerError(response, bytes, path, sourcePath) {
+  if (![400, 404, 422].includes(response.status) || (!['/v1/responses', '/v1/chat/completions'].includes(path) && !isBackendResponsesRoute(path))
     || sourcePath === '/v1/responses/compact' || bytes.length > 64 * 1024) return null;
-  return responseValidationError(parseJson(bytes), path);
+  return callerRejectionError(response.status, parseJson(bytes), path);
 }
 
 function projectNativeMisalignmentEvent(event) {

@@ -9,7 +9,7 @@ import { Store } from '../src/store.js';
 import { CodexHostHealth } from '../src/codex-host-health.js';
 import { upstreamPacerForStore } from '../src/upstream-pacer.js';
 import { compatibilityContext, compatibilityLearningForStore } from '../src/compatibility-learning.js';
-import { gatewayCandidateAttempts, projectPublicWebSocketFrame } from '../src/proxy.js';
+import { gatewayCandidateAttempts, projectPublicWebSocketFrame, proxyRequest } from '../src/proxy.js';
 import { adaptResponsesRequest } from '../src/openai-adapters.js';
 import { continuityAliasSessionId, promptCacheSessionId } from '../src/codex-compatibility.js';
 import { countClaudeInputTokens } from '../src/claude-input-tokens.js';
@@ -3085,6 +3085,119 @@ test('skips a paced automatic candidate when another account can start immediate
     assert.deepEqual(accounts, ['acct-paced-first', 'acct-paced-second']);
     assert.equal(store.get(first.id).health, undefined);
   } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('returns sanitized 4xx instead of 502 for Compass/AIS 403 and structured caller rejections, and logs safe metadata', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-caller-4xx-'));
+  const store = new Store(dir);
+  const ais = store.create({ type: 'compass', quotaSource: 'ais', projectId: 'ais-403', projectKey: 'secret-ais-key' });
+  store.setCap(ais.id, { capDollars: 100 });
+  const warnings = [];
+  let responseSpec = { status: 403, body: { error: { type: 'permission_error', message: 'private AIS project detail' } } };
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => void proxyRequest({
+      req, res, path: new URL(req.url, 'http://localhost').pathname,
+      payload: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+      store, apiKey: null,
+      logger: { warn: (line) => warnings.push(String(line)) },
+      fetchImpl: async () => new Response(JSON.stringify(responseSpec.body), {
+        status: responseSpec.status,
+        headers: { 'content-type': 'application/json' }
+      })
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    // 1. Compass/AIS 403 caller rejection -> 403 upstream_permission_denied (not 502)
+    let result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 403);
+    assert.deepEqual(result.body.error, {
+      type: 'permission_error',
+      code: 'upstream_permission_denied',
+      message: 'Upstream denied access to this request',
+      param: null
+    });
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+    assert.ok(warnings.at(-1)?.includes('compass/ais'));
+    assert.ok(warnings.at(-1)?.includes('upstreamStatus=403'));
+    assert.ok(warnings.at(-1)?.includes('publicStatus=403'));
+    assert.equal(warnings.at(-1)?.includes('private'), false);
+
+    // 2. context_length_exceeded -> 400
+    responseSpec = { status: 400, body: { error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'private token count detail' } } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 400);
+    assert.equal(result.body.error.code, 'context_length_exceeded');
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+
+    // 3. previous_response_not_found -> 404
+    responseSpec = { status: 404, body: { error: { type: 'invalid_request_error', code: 'previous_response_not_found', message: 'private resp id' } } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi', previous_response_id: 'resp_123' });
+    assert.equal(result.response.status, 404);
+    assert.equal(result.body.error.code, 'previous_response_not_found');
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+
+    // 4. All candidates return model_not_found -> 404 (not 502)
+    responseSpec = { status: 404, body: { error: { type: 'invalid_request_error', code: 'model_not_found', param: 'model', message: 'private catalog detail' } } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 404);
+    assert.equal(result.body.error.code, 'model_not_found');
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('passes upstream failure status, code, and provider metadata to sharingStore.releaseReservation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-pooler-node-share-failure-details-'));
+  const store = new Store(dir);
+  const ais = store.create({ type: 'compass', quotaSource: 'ais', projectId: 'ais-share', projectKey: 'secret' });
+  store.setCap(ais.id, { capDollars: 100 });
+  const released = [];
+  const sharingStore = {
+    shareSessionAccess: () => ({ shareSessionId: 'sess-1', upstreamId: ais.id, scopeId: 'default', remainingMicros: 1_000_000 }),
+    reserveSession: (_sessionId, attemptId) => ({ id: attemptId }),
+    releaseReservation: (attemptId, errorCode, details) => { released.push({ attemptId, errorCode, details }); return true; }
+  };
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      req.sharingStore = sharingStore;
+      req.proxyAuth = { kind: 'share_session', shareSessionId: 'sess-1', upstreamId: ais.id, scopeId: 'default' };
+      void proxyRequest({
+        req, res, path: '/v1/responses',
+        payload: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+        store, apiKey: null,
+        fetchImpl: async () => new Response(JSON.stringify({
+          error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'too long' }
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 400);
+    assert.equal(released.length, 1);
+    assert.equal(released[0].errorCode, 'upstream_request_rejected');
+    assert.deepEqual(released[0].details, {
+      statusCode: 400,
+      upstreamCode: 'context_length_exceeded',
+      upstreamType: 'compass',
+      quotaSource: 'ais'
+    });
+  } finally {
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
   }

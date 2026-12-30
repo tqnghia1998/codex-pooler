@@ -77,7 +77,7 @@ export function reserveShareRequest(req, attemptId, { model = '', route = '' } =
   }));
 }
 
-export function releaseShareRequest(req, attemptId, errorCode = 'request_failed') {
+export function releaseShareRequest(req, attemptId, errorCode = 'request_failed', details = null) {
   if (!isShareCredential(req.proxyAuth) || !attemptId) return false;
-  return Boolean(req.sharingStore?.releaseReservation(attemptId, errorCode));
+  return Boolean(req.sharingStore?.releaseReservation(attemptId, errorCode, details));
 }
