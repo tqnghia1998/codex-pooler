@@ -20,7 +20,7 @@ import { ensureProviderCredentials, refreshProviderCredentials } from './provide
 import { AdapterError, adaptChatRequest, adaptResponsesRequest, toolNamespaces, lowerNonStrictFunctionTools, validateToolOutputImages, withoutUserIdentifier } from './openai-adapters.js';
 import { codexHostUnavailable, pacingUnavailable, upstreamFailure } from './public-errors.js';
 import { DEFAULT_INGRESS_LIMITS, HttpError, hasDuplicateHost } from './http-ingress.js';
-import { callerRejectionError } from './response-validation.js';
+import { callerRejectionError, classifyCallerErrorCategory } from './response-validation.js';
 import { admissionPolicy, firewallAllowed, hostAllowed } from './admission.js';
 import { cheapestPricedModel, hasMeasuredUsage, extractUsage, mergeUsage, priceUsage, requestCacheWriteTtl } from './pricing.js';
 import { chatUsage, consumeSseChunk, createChatStreamState, createPublicResponsesState, createSseParserState, decodeSseBlock, failedIncompleteResponse, normalizeChatEvent, normalizePublicResponsesEvent, pendingSseBlock, quotaIncompleteReason, restoreToolCallNamespaces, retryableFirstSseEvent, splitSseBlocks } from './openai-streaming.js';
@@ -368,18 +368,23 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
       responseStatusCode: response.status
     });
     const validAnthropic = response.status >= 400 && response.status < 500 && ['compass', 'claude'].includes(upstream.type) && CLAUDE_MESSAGES_PATHS.has(sourcePath) && validAnthropicError(errorBytes);
-    const callerError = publicCallerError(response, errorBytes, path, sourcePath);
+    const callerDiag = response.status >= 400 && response.status < 500
+      ? classifyCallerErrorCategory(errorBody, errorBytes, path)
+      : null;
+    const callerError = validAnthropic
+      ? null
+      : publicCallerError(response, errorBytes, path, sourcePath, { allowGenericBadRequest: outcome.class === 'caller' });
     const modelUnavailable = failureCode === 'upstream_model_unavailable' || outcome.modelNotFound;
     let publicStatus = 502;
     if (policyError) {
       publicStatus = response.status;
       sendJson(res, response.status, { error: policyError });
-    } else if (callerError) {
-      publicStatus = callerError.status;
-      sendJson(res, callerError.status, { error: callerError.error });
     } else if (validAnthropic) {
       publicStatus = response.status;
       writeResponse(res, response, errorBytes, responseOptions);
+    } else if (callerError) {
+      publicStatus = callerError.status;
+      sendJson(res, callerError.status, callerError.body || { error: callerError.error });
     } else if (response.status === 429) {
       publicStatus = 429;
       sendJson(res, 429, { error: nativeRateLimit || nativeRateLimitError(errorBytes, path) }, retryAfterHeader(response));
@@ -405,6 +410,7 @@ async function proxyRequestWithRecovery({ req, res, path, payload, store, apiKey
       upstreamStatus: response.status,
       publicStatus,
       outcome,
+      callerDiag,
       errorCode: resolvedErrorCode
     });
     return;
@@ -1282,7 +1288,8 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
         const outcome = {
           ...applyClaudeRequestScopedAction(classifyHttpResponse(response, body, {
             allowMisalignmentPolicy: policyRoute(path, sourcePath),
-            upstreamType: upstream.type
+            upstreamType: upstream.type,
+            quotaSource: upstream.quotaSource
           }), upstream, response.status, body, claudeConfig),
           model: payload?.model
         };
@@ -1446,12 +1453,16 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
       }), upstream, response.status, body, claudeConfig),
       model: payload?.model
     };
+    const callerDiag = response.status >= 400 && response.status < 500
+      ? classifyCallerErrorCategory(body, null, path)
+      : null;
+    const shareUpstreamCode = outcome.errorCode || callerDiag?.upstreamCode || null;
     const retryable = sourcePath !== '/v1/responses/compact' && outcome.retryable;
     if (retryable) {
       if (outcome.modelNotFound && upstream.type === 'codex') modelCatalog.markUnsupported(upstream.id, payload?.model);
       const errorBytes = await readBoundedResponse(response, 1024 * 1024, upstreamDeadlines);
       store.settleUpstreamAttempt(upstream.id, admission, outcome);
-      settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status, outcome.errorCode);
+      settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status, shareUpstreamCode);
       const failureCode = gatewayOutcomeCode(outcome);
       retryGatewayAttempt(store, lifecycle, attemptId, { errorCode: failureCode, responseStatusCode: response.status });
       terminalFailure = {
@@ -1466,7 +1477,7 @@ async function dispatchCandidates({ store, candidates, sourcePath, payload, req,
       continue;
     }
     store.settleUpstreamAttempt(upstream.id, admission, outcome);
-    settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status, outcome.errorCode);
+    settleFailedAttempt(req, store, upstream, attemptId, startedAt, body, payload, gatewayOutcomeCode(outcome), response.status, shareUpstreamCode);
     return { upstream, attemptId, startedAt, response, admission: null };
   }
   return terminalFailure;
@@ -2712,13 +2723,16 @@ function logProxyFailure(logger, stage, upstreamId, error) {
   logger?.warn?.(`proxy ${stage} failed for upstream ${upstreamId}: ${error?.name || 'Error'}`);
 }
 
-function logUpstreamHttpFailure(logger, { upstream, path, upstreamStatus, publicStatus, outcome, errorCode }) {
+function logUpstreamHttpFailure(logger, { upstream, path, upstreamStatus, publicStatus, outcome, callerDiag = null, errorCode }) {
   if (!logger?.warn) return;
   const provider = upstream?.quotaSource ? `${upstream.type}/${upstream.quotaSource}` : (upstream?.type || 'unknown');
   const rawCode = typeof outcome?.errorCode === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(outcome.errorCode) ? outcome.errorCode : '';
   const outcomeDetail = rawCode ? `${outcome?.class || 'unknown'}/${rawCode}` : (outcome?.class || 'unknown');
+  const categoryPart = callerDiag?.category
+    ? `, category=${callerDiag.category}, shape=${callerDiag.shape || 'unknown'}${callerDiag.errorType ? `, errorType=${callerDiag.errorType}` : ''}`
+    : '';
   logger.warn(
-    `proxy upstream error for upstream ${upstream?.id || 'unknown'} (${provider}, route=${path || 'unknown'}, upstreamStatus=${upstreamStatus}, publicStatus=${publicStatus}, outcome=${outcomeDetail}, code=${errorCode || 'unknown'})`
+    `proxy upstream error for upstream ${upstream?.id || 'unknown'} (${provider}, route=${path || 'unknown'}, upstreamStatus=${upstreamStatus}, publicStatus=${publicStatus}, outcome=${outcomeDetail}${categoryPart}, code=${errorCode || 'unknown'})`
   );
 }
 
@@ -4812,10 +4826,17 @@ function publicPolicyError(bytes, path, sourcePath) {
   return policyRoute(path, sourcePath) ? publicMisalignmentError(parseJson(bytes)) : null;
 }
 
-function publicCallerError(response, bytes, path, sourcePath) {
-  if (![400, 404, 422].includes(response.status) || (!['/v1/responses', '/v1/chat/completions'].includes(path) && !isBackendResponsesRoute(path))
+function publicCallerError(response, bytes, path, sourcePath, { allowGenericBadRequest = false } = {}) {
+  const isAnthropicMessages = CLAUDE_MESSAGES_PATHS.has(sourcePath);
+  const inferenceRoute = ['/v1/responses', '/v1/chat/completions'].includes(path)
+    || isBackendResponsesRoute(path)
+    || isAnthropicMessages;
+  if (![400, 404, 422].includes(response.status) || !inferenceRoute
     || sourcePath === '/v1/responses/compact' || bytes.length > 64 * 1024) return null;
-  return callerRejectionError(response.status, parseJson(bytes), path);
+  return callerRejectionError(response.status, parseJson(bytes), path, {
+    allowGenericBadRequest,
+    anthropicEnvelope: isAnthropicMessages
+  });
 }
 
 function projectNativeMisalignmentEvent(event) {

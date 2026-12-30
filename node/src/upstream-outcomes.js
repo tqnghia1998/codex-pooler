@@ -1,6 +1,6 @@
 import { terminalRuntimeAuthDenial } from './runtime-auth.js';
 import { misalignmentPolicyFailure } from './policy-failures.js';
-import { responseValidationError } from './response-validation.js';
+import { isModelNotFoundMessage, responseValidationError } from './response-validation.js';
 import { isClaudeOAuthUpstream } from './domain.js';
 import { failedIncompleteResponse, quotaIncompleteReason } from './openai-streaming.js';
 import { dispatchBlocked } from './codex-host-health.js';
@@ -68,6 +68,7 @@ export function classifyHttpResponse(response, structuredBody = null, { allowMis
     errorCode: structured.code,
     errorType: structured.type,
     errorParam: structured.param,
+    modelNotFoundText: structured.modelNotFoundText,
     fastModeCredits: fastModeCreditsRequired(structured.message)
   }, allowMisalignmentPolicy);
 }
@@ -293,12 +294,13 @@ export function parseResetCooldownMs(value, now = Date.now()) {
 }
 
 function outcomeForStatus(status, metadata = {}, allowMisalignmentPolicy = false) {
-  const { fastModeCredits = false, ...publicMetadata } = metadata;
+  const { fastModeCredits = false, modelNotFoundText = false, ...publicMetadata } = metadata;
   const normalized = {
     ...publicMetadata,
     code: publicMetadata.code ?? publicMetadata.errorCode ?? null,
     type: publicMetadata.type ?? publicMetadata.errorType ?? null,
-    param: publicMetadata.param ?? publicMetadata.errorParam ?? null
+    param: publicMetadata.param ?? publicMetadata.errorParam ?? null,
+    modelNotFoundText
   };
   if (!Number.isFinite(status)) return { class: 'unknown', retryable: false };
   if (status >= 200 && status < 300) return { class: 'success', retryable: false, status };
@@ -316,8 +318,8 @@ function outcomeForStatus(status, metadata = {}, allowMisalignmentPolicy = false
   }
   if (status >= 400 && status < 500) {
     return modelNotFound(normalized)
-      ? { class: 'caller', retryable: true, modelNotFound: true, status, ...metadata }
-      : { class: 'caller', retryable: false, status, ...metadata };
+      ? { class: 'caller', retryable: true, modelNotFound: true, status, ...publicMetadata, errorCode: publicMetadata.errorCode || 'model_not_found' }
+      : { class: 'caller', retryable: false, status, ...publicMetadata };
   }
   if (status >= 500 && status < 600) return { class: 'transient', retryable: true, status, ...metadata };
   return { class: 'unknown', retryable: false, status, ...metadata };
@@ -336,10 +338,16 @@ function structuredError(value) {
     value
   ];
   const source = candidates.find((candidate) => candidate && typeof candidate === 'object' && !Array.isArray(candidate)) || {};
+  const detailText = typeof source.message === 'string'
+    ? source.message
+    : typeof value?.detail === 'string'
+      ? value.detail
+      : '';
   return {
     code: safeField(source.code),
     type: safeField(source.type),
     param: safeField(source.param),
+    modelNotFoundText: isModelNotFoundMessage(detailText),
     fastModeCredits: fastModeCreditsRequired(source.message),
     status: finiteStatus(source.status ?? source.status_code)
   };
@@ -353,7 +361,8 @@ function fastModeCreditsRequired(message) {
 function modelNotFound(error) {
   return error?.code === 'model_not_found'
     || error?.type === 'model_not_found'
-    || error?.type === 'invalid_request_error' && error?.param === 'model';
+    || error?.type === 'invalid_request_error' && error?.param === 'model'
+    || error?.modelNotFoundText === true;
 }
 
 function quotaCode(code, type) {

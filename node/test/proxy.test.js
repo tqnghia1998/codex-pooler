@@ -2142,7 +2142,11 @@ test('relays bounded detail validation and maps Chat input paths to messages', a
     });
     detail = 'Unsupported parameter: tool_choice; secret';
     const malformed = await request(base, '/v1/responses', { model: 'gpt-5.6-sol', input: 'hello' }, auth);
-    assert.equal(malformed.response.status, 502);
+    assert.equal(malformed.response.status, 400);
+    assert.deepEqual(malformed.body.error, {
+      type: 'invalid_request_error', code: 'upstream_request_rejected', param: null,
+      message: 'Upstream rejected the request'
+    });
     assert.equal(JSON.stringify(malformed.body).includes('secret'), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -2190,7 +2194,9 @@ test('classifies upstream 400 diagnostics as request rejections', async () => {
       model: 'claude-sonnet-4-6',
       input: 'hello'
     }, { authorization: 'Bearer diagnostics-key' });
-    assert.equal(result.response.status, 502);
+    assert.equal(result.response.status, 400);
+    assert.equal(result.body.error.code, 'upstream_request_rejected');
+    assert.equal(JSON.stringify(result.body).includes('private provider detail'), false);
     const failure = store.gatewayDiagnostics().failures[0];
     assert.equal(failure.responseStatusCode, 400);
     assert.equal(failure.errorCode, 'upstream_request_rejected');
@@ -3149,6 +3155,43 @@ test('returns sanitized 4xx instead of 502 for Compass/AIS 403 and structured ca
     assert.equal(result.response.status, 404);
     assert.equal(result.body.error.code, 'model_not_found');
     assert.equal(JSON.stringify(result.body).includes('private'), false);
+
+    // 5. Compass/AIS 400 with code 400001 -> sanitized 400 + category=ais_400001
+    responseSpec = { status: 400, body: { error: { code: '400001', message: 'private AIS 400001 text' } } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 400);
+    assert.equal(result.body.error.code, 'upstream_request_rejected');
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+    assert.ok(warnings.at(-1)?.includes('publicStatus=400'));
+    assert.ok(warnings.at(-1)?.includes('category=ais_400001'));
+    assert.equal(warnings.at(-1)?.includes('private'), false);
+
+    // 6. Compass/AIS non-native 400 on /v1/messages -> sanitized Anthropic 400 envelope (not 502)
+    responseSpec = { status: 400, body: { code: 400001, message: 'private AIS messages detail' } };
+    result = await request(base, '/v1/messages', { model: 'claude-sonnet-4-6', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(result.response.status, 400);
+    assert.deepEqual(result.body, {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'Upstream rejected the request' }
+    });
+    assert.equal(JSON.stringify(result.body).includes('private'), false);
+    assert.ok(warnings.at(-1)?.includes('category=ais_400001'));
+    assert.ok(warnings.at(-1)?.includes('shape=code_obj'));
+
+    // 7. Codex-style detail 400 for unsupported model -> 404 model_not_found, and detail 400 for context length -> 400 context_length_exceeded
+    responseSpec = { status: 400, body: { detail: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 404);
+    assert.equal(result.body.error.code, 'model_not_found');
+    assert.equal(JSON.stringify(result.body).includes('ChatGPT'), false);
+
+    responseSpec = { status: 400, body: { detail: 'Input exceeds the context window of this model. private-id' } };
+    result = await request(base, '/v1/responses', { model: 'gpt-6.1-sol', input: 'hi' });
+    assert.equal(result.response.status, 400);
+    assert.equal(result.body.error.code, 'context_length_exceeded');
+    assert.equal(JSON.stringify(result.body).includes('private-id'), false);
+    assert.ok(warnings.at(-1)?.includes('category=context_length_exceeded'));
+    assert.ok(warnings.at(-1)?.includes('shape=detail'));
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

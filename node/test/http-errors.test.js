@@ -88,11 +88,11 @@ test('redacts every provider error except valid Anthropic Messages 4xx envelopes
   };
   const { server, base } = await runningServer(configuredStore(dir), fetchImpl);
   try {
-    for (const [nextMode, path, type, expectedStatus] of [
-      ['codex-400', '/v1/responses', 'codex', 502],
-      ['codex-500', '/v1/responses', 'codex', 502],
-      ['compass-400', '/v1/chat/completions', 'compass', 502],
-      ['codex-401', '/v1/responses', 'codex', 502]
+    for (const [nextMode, path, type, expectedStatus, expectedError] of [
+      ['codex-400', '/v1/responses', 'codex', 400, { type: 'invalid_request_error', code: 'upstream_request_rejected', message: 'Upstream rejected the request' }],
+      ['codex-500', '/v1/responses', 'codex', 502, { type: 'server_error', code: 'upstream_error', message: 'Upstream request failed' }],
+      ['compass-400', '/v1/chat/completions', 'compass', 400, { type: 'invalid_request_error', code: 'upstream_request_rejected', message: 'Upstream rejected the request' }],
+      ['codex-401', '/v1/responses', 'codex', 502, { type: 'server_error', code: 'upstream_error', message: 'Upstream request failed' }]
     ]) {
       mode = nextMode;
       const payload = path.includes('chat')
@@ -100,9 +100,9 @@ test('redacts every provider error except valid Anthropic Messages 4xx envelopes
         : { model: 'gpt-5.6-sol', input: 'hi' };
       const result = await post(base, path, payload, { 'x-upstream-type': type });
       assert.equal(result.response.status, expectedStatus, nextMode);
-      assert.equal(result.body.error.type, 'server_error', nextMode);
-      assert.equal(result.body.error.code, 'upstream_error', nextMode);
-      assert.equal(result.body.error.message, 'Upstream request failed', nextMode);
+      assert.equal(result.body.error.type, expectedError.type, nextMode);
+      assert.equal(result.body.error.code, expectedError.code, nextMode);
+      assert.equal(result.body.error.message, expectedError.message, nextMode);
       assert.equal(JSON.stringify(result.body).includes('secret'), false, nextMode);
     }
 
