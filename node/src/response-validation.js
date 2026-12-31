@@ -3,7 +3,8 @@ const CODES = new Set([
   'missing_required_parameter', 'invalid_type', 'string_above_max_length',
   'string_below_min_length', 'array_above_max_length', 'empty_array',
   'unknown_parameter', 'invalid_parameter', 'invalid_image_format',
-  'invalid_image_url', 'image_parse_error', 'invalid_schema', 'invalid_json'
+  'invalid_image_url', 'image_parse_error', 'invalid_schema',
+  'invalid_function_parameters', 'invalid_json'
 ]);
 
 const SAFE_ERROR_TYPES = new Set([
@@ -132,9 +133,18 @@ export function classifyCallerErrorCategory(body, bytes = null, path = '/v1/resp
   if (text && SESSION_INVALID_TEXT.test(text)) return make('session_invalid');
   if (text && PERMISSION_PLAN_TEXT.test(text)) return make('permission_or_plan', 'upstream_permission_denied');
   if (text) {
-    if (FUNCTION_SCHEMA_TEXT.test(text)) return make('invalid_function_schema');
-    if (RESPONSE_FORMAT_SCHEMA_TEXT.test(text)) return make('invalid_response_format_schema');
-    if (GENERIC_SCHEMA_TEXT.test(text)) return make('invalid_schema');
+    if (FUNCTION_SCHEMA_TEXT.test(text)) {
+      const reason = schemaFailureReason(text);
+      return make(reason ? `invalid_function_schema:${reason}` : 'invalid_function_schema', 'invalid_function_schema');
+    }
+    if (RESPONSE_FORMAT_SCHEMA_TEXT.test(text)) {
+      const reason = schemaFailureReason(text);
+      return make(reason ? `invalid_response_format_schema:${reason}` : 'invalid_response_format_schema', 'invalid_response_format_schema');
+    }
+    if (GENERIC_SCHEMA_TEXT.test(text)) {
+      const reason = schemaFailureReason(text);
+      return make(reason ? `invalid_schema:${reason}` : 'invalid_schema', 'invalid_schema');
+    }
     if (INVALID_JSON_TEXT.test(text)) return make('invalid_json');
     if (MISSING_REQUIRED_TEXT.test(text)) return make('missing_required', 'missing_required_parameter');
     if (UNSUPPORTED_PARAM_TEXT.test(text)) return make('unsupported_parameter');
@@ -242,6 +252,15 @@ export function callerRejectionError(status, body, path = '/v1/responses', { all
         param: null
       });
     }
+    if (isSchemaCategory(diag.category)) {
+      const param = diag.param ? mapChatParam(diag.param, path) : null;
+      return wrap(numericStatus, {
+        type: 'invalid_request_error',
+        code: 'invalid_schema',
+        message: `upstream rejected${param ? ` parameter ${param}` : ' the request'} (invalid_schema)`,
+        param
+      });
+    }
     if (allowGenericBadRequest) {
       return wrap(numericStatus, {
         type: 'invalid_request_error',
@@ -308,4 +327,27 @@ function supportedValues(message) {
   const quotedBefore = new Set((message.slice(0, message.indexOf(marker)).match(/'([^']+)'/g) || []).map((value) => value.slice(1, -1)));
   const unique = [...new Set(values.filter((value) => !quotedBefore.has(value)))];
   return unique.length && unique.length <= 12 ? unique : null;
+}
+
+function isSchemaCategory(category) {
+  return category === 'invalid_schema'
+    || category.startsWith('invalid_schema:')
+    || category === 'invalid_function_schema'
+    || category.startsWith('invalid_function_schema:')
+    || category === 'invalid_response_format_schema'
+    || category.startsWith('invalid_response_format_schema:');
+}
+
+function schemaFailureReason(text) {
+  if (/array schema missing items|\bmissing items\b|\bitems\b.*required/i.test(text)) return 'missing_items';
+  if (/\badditionalProperties\b/i.test(text)) return 'additional_properties';
+  if (/\brequired\b.*(?:propert|supply|missing|include|extra|must)|(?:propert|missing).*\brequired\b/i.test(text)) return 'required_mismatch';
+  if (/\b(?:oneOf|anyOf|allOf)\b.*(?:not permitted|not supported|top[- ]level|root)|(?:top[- ]level|root).*\b(?:oneOf|anyOf|allOf)\b/i.test(text)) return 'top_level_combinator';
+  if (/\b(?:oneOf|anyOf|allOf)\b/i.test(text)) return 'combinator';
+  if (/\$ref|reference|pointer|\$defs|\bdefinitions\b/i.test(text)) return 'ref';
+  if (/\benum\b/i.test(text)) return 'enum';
+  if (/\btype\b.*(?:must be|missing|invalid|unsupported|expected|array|object|string)|missing.*\btype\b/i.test(text)) return 'type';
+  if (/\bformat\b|unsupported keyword|not supported|not permitted/i.test(text)) return 'unsupported_keyword';
+  if (/too (?:deep|large|complex|many)|nesting|depth|limit/i.test(text)) return 'complexity_limit';
+  return null;
 }

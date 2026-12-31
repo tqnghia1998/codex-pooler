@@ -709,3 +709,73 @@ test('accepts optional tool-search declarations and validates replay payloads wi
   ]) assertAdapterError(() => adaptResponsesRequest({ model: 'gpt', input: [item] }), { param: 'input' });
   assertAdapterError(() => adaptResponsesRequest({ model: 'gpt', input: 'hi', tools: [{ type: 'tool_search', execution: 'future' }] }), { param: 'tools' });
 });
+
+test('hardens non-strict function tool schemas against common MCP and Codex schema incompatibilities', () => {
+  const adapted = adaptResponsesRequest({
+    model: 'gpt-6.2-sol',
+    input: 'run tools',
+    tools: [
+      {
+        type: 'function',
+        name: 'union_root_tool',
+        parameters: {
+          anyOf: [
+            { type: 'object', properties: { mode: { const: 'fast' }, query: { type: 'string', nullable: true } }, required: ['mode', 'query'] },
+            { type: 'object', properties: { mode: { const: 'deep' }, limit: { type: 'integer' } }, required: ['mode', 'ghost'] }
+          ]
+        }
+      },
+      {
+        type: 'function',
+        name: 'ref_and_empty_keywords',
+        parameters: {
+          $ref: '#/$defs/RootArgs',
+          $defs: {
+            RootArgs: {
+              type: 'object',
+              properties: {
+                node: { $ref: '#/$defs/Child', description: 'must strip sibling description on $ref' },
+                broken: { $ref: '#/$defs/DoesNotExist', type: 'string', description: 'fallback kept' },
+                badEnum: { type: 'string', enum: [], anyOf: [], oneOf: [], allOf: [] },
+                tuple2020: { type: 'array', prefixItems: [{ type: 'string' }, { type: 'number' }] },
+                badType: { type: ['string', 'invalid_kind', 'string'] },
+                strWithReq: { type: 'string', required: ['nope'] }
+              },
+              required: ['node', 'node', 'missing_key']
+            },
+            Child: { type: 'string' }
+          }
+        },
+        output_schema: {
+          type: 'object',
+          properties: { items: { type: 'array' } },
+          required: ['items', 'nonexistent']
+        }
+      }
+    ]
+  });
+
+  const unionParams = adapted.tools[0].parameters;
+  assert.equal(unionParams.type, 'object');
+  assert.equal('anyOf' in unionParams, false);
+  assert.deepEqual(unionParams.required, ['mode']);
+  assert.deepEqual(unionParams.properties.query, { type: ['string', 'null'] });
+  assert.deepEqual(unionParams.properties.limit, { type: 'integer' });
+  assert.deepEqual(unionParams.properties.mode, { anyOf: [{ enum: ['fast'] }, { enum: ['deep'] }] });
+
+  const refParams = adapted.tools[1].parameters;
+  assert.equal(refParams.type, 'object');
+  assert.equal('$ref' in refParams, false);
+  assert.deepEqual(refParams.required, ['node']);
+  assert.deepEqual(refParams.properties.node, { $ref: '#/$defs/Child' });
+  assert.deepEqual(refParams.properties.broken, { type: 'string', description: 'fallback kept' });
+  assert.deepEqual(refParams.properties.badEnum, { type: 'string' });
+  assert.deepEqual(refParams.properties.tuple2020, { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }] } });
+  assert.deepEqual(refParams.properties.badType, { type: 'string' });
+  assert.deepEqual(refParams.properties.strWithReq, { type: 'string' });
+  assert.deepEqual(adapted.tools[1].output_schema, {
+    type: 'object',
+    properties: { items: { type: 'array', items: {} } },
+    required: ['items']
+  });
+});

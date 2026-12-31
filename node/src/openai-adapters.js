@@ -710,6 +710,8 @@ function validateInputUpdates(input) {
   });
 }
 
+const JSON_SCHEMA_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'object', 'array', 'null']);
+
 export function lowerNonStrictFunctionTools(tools) {
   return Array.isArray(tools) ? tools.map(lowerTool) : tools;
 }
@@ -717,34 +719,169 @@ export function lowerNonStrictFunctionTools(tools) {
 function lowerTool(tool) {
   if (!plainObject(tool)) return tool;
   if (tool.type === 'namespace' && Array.isArray(tool.tools)) return { ...tool, tools: tool.tools.map(lowerTool) };
-  if (tool.type === 'function' && tool.strict !== true && (plainObject(tool.parameters) || typeof tool.parameters === 'boolean')) return { ...tool, parameters: lowerSchema(tool.parameters, true) };
+  if (tool.type === 'function' && tool.strict !== true) {
+    let next = tool;
+    if (plainObject(tool.parameters) || typeof tool.parameters === 'boolean') {
+      next = { ...next, parameters: lowerSchema(tool.parameters, true, tool.parameters) };
+    }
+    if (plainObject(tool.output_schema) || typeof tool.output_schema === 'boolean') {
+      next = { ...next, output_schema: lowerSchema(tool.output_schema, true, tool.output_schema) };
+    }
+    return next;
+  }
   return tool;
 }
 
-function lowerSchema(schema, root = false) {
-  if (typeof schema === 'boolean') return root ? { type: 'object', properties: {} } : {};
-  if (!plainObject(schema)) return {};
-  const out = {};
-  for (const [key, value] of Object.entries(schema)) {
-    if (key === '$ref' && typeof value === 'string' || key === 'description' && typeof value === 'string' || key === 'enum' && Array.isArray(value) || key === 'required' && Array.isArray(value) && value.every((v) => typeof v === 'string') || key === 'additionalProperties' && typeof value === 'boolean') out[key] = value;
-    else if (key === 'type' && (typeof value === 'string' && value || Array.isArray(value) && value.length && value.every((v) => typeof v === 'string' && v))) out[key] = value;
-    else if (key === 'properties' && plainObject(value)) out.properties = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child)]));
-    else if (key === 'items' && (plainObject(value) || typeof value === 'boolean')) out.items = lowerSchema(value);
-    else if (key === 'items' && Array.isArray(value)) out.items = value.map((child) => lowerSchema(child));
-    else if (key === 'additionalProperties' && plainObject(value)) out.additionalProperties = lowerSchema(value);
-    else if (['anyOf', 'oneOf', 'allOf'].includes(key) && Array.isArray(value)) out[key] = value.map((child) => lowerSchema(child));
-    else if (['$defs', 'definitions'].includes(key) && plainObject(value)) out[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child)]));
-    else if (key === 'const') out.enum = [value];
+function resolveLocalSchemaRef(ref, rootSchema) {
+  if (typeof ref !== 'string' || !ref.startsWith('#/') || !plainObject(rootSchema)) return null;
+  const tokens = ref.slice(2).split('/').map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'));
+  if (!['$defs', 'definitions'].includes(tokens[0]) || !tokens[1]) return null;
+  let target = rootSchema;
+  for (const token of tokens) {
+    if (!plainObject(target) || !Object.hasOwn(target, token)) return null;
+    target = target[token];
   }
-  if (!out.$ref && out.type === undefined) {
+  return plainObject(target) ? target : null;
+}
+
+function normalizeSchemaType(value, nullable = false) {
+  let types = [];
+  if (typeof value === 'string') {
+    if (JSON_SCHEMA_TYPES.has(value)) types.push(value);
+  } else if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (typeof entry === 'string' && JSON_SCHEMA_TYPES.has(entry) && !types.includes(entry)) types.push(entry);
+    }
+  }
+  if (nullable && types.length && !types.includes('null')) types.push('null');
+  if (!types.length) return undefined;
+  return types.length === 1 ? types[0] : types;
+}
+
+function schemaTypeIncludes(type, expected) {
+  return type === expected || (Array.isArray(type) && type.includes(expected));
+}
+
+function flattenRootCombinators(out, rootSchema) {
+  const combinators = ['allOf', 'anyOf', 'oneOf'].filter((key) => Array.isArray(out[key]) && out[key].length > 0);
+  if (!combinators.length) return;
+  const properties = plainObject(out.properties) ? { ...out.properties } : {};
+  let required = Array.isArray(out.required) ? [...out.required] : [];
+  for (const key of combinators) {
+    const branches = out[key];
+    delete out[key];
+    const branchRequiredSets = [];
+    for (const branch of branches) {
+      const resolved = branch?.$ref
+        ? lowerSchema(resolveLocalSchemaRef(branch.$ref, rootSchema), false, rootSchema)
+        : branch;
+      if (!plainObject(resolved)) continue;
+      if (plainObject(resolved.properties)) {
+        for (const [name, propSchema] of Object.entries(resolved.properties)) {
+          if (!Object.hasOwn(properties, name)) {
+            properties[name] = propSchema;
+          } else if (JSON.stringify(properties[name]) !== JSON.stringify(propSchema)) {
+            const existing = properties[name];
+            if (Array.isArray(existing.anyOf)) {
+              if (!existing.anyOf.some((candidate) => JSON.stringify(candidate) === JSON.stringify(propSchema))) {
+                properties[name] = { anyOf: [...existing.anyOf, propSchema] };
+              }
+            } else {
+              properties[name] = { anyOf: [existing, propSchema] };
+            }
+          }
+        }
+      }
+      branchRequiredSets.push(new Set(Array.isArray(resolved.required) ? resolved.required : []));
+    }
+    if (key === 'allOf') {
+      for (const reqSet of branchRequiredSets) {
+        for (const name of reqSet) if (!required.includes(name)) required.push(name);
+      }
+    } else if (branchRequiredSets.length) {
+      const shared = [...branchRequiredSets[0]].filter((name) => branchRequiredSets.every((set) => set.has(name)));
+      for (const name of shared) if (!required.includes(name)) required.push(name);
+    }
+  }
+  out.type = 'object';
+  out.properties = properties;
+  if (required.length) {
+    const filtered = required.filter((name) => Object.hasOwn(properties, name));
+    if (filtered.length) out.required = filtered;
+    else delete out.required;
+  }
+}
+
+function lowerSchema(schema, root = false, rootSchema = schema, seenRefs = new Set()) {
+  if (typeof schema === 'boolean') return root ? { type: 'object', properties: {} } : {};
+  if (!plainObject(schema)) return root ? { type: 'object', properties: {} } : {};
+  if (root && typeof schema.$ref === 'string') {
+    const target = resolveLocalSchemaRef(schema.$ref, rootSchema);
+    if (target && !seenRefs.has(schema.$ref)) {
+      const merged = { ...schema, ...target };
+      delete merged.$ref;
+      return lowerSchema(merged, true, rootSchema, new Set([...seenRefs, schema.$ref]));
+    }
+  }
+  if (!root && typeof schema.$ref === 'string') {
+    if (resolveLocalSchemaRef(schema.$ref, rootSchema)) {
+      return { $ref: schema.$ref };
+    }
+  }
+  const out = {};
+  const nullable = schema.nullable === true;
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === 'description' && typeof value === 'string') out.description = value;
+    else if (key === 'enum' && Array.isArray(value) && value.length > 0) out.enum = value;
+    else if (key === 'required' && Array.isArray(value) && value.every((v) => typeof v === 'string')) out.required = [...new Set(value)];
+    else if (key === 'additionalProperties' && typeof value === 'boolean') out.additionalProperties = value;
+    else if (key === 'type') {
+      const normalizedType = normalizeSchemaType(value, nullable);
+      if (normalizedType !== undefined) out.type = normalizedType;
+    } else if (key === 'properties' && plainObject(value)) {
+      out.properties = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child, false, rootSchema, seenRefs)]));
+    } else if (key === 'items' && (plainObject(value) || typeof value === 'boolean')) {
+      out.items = lowerSchema(value, false, rootSchema, seenRefs);
+    } else if (key === 'items' && Array.isArray(value)) {
+      out.items = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs));
+    } else if (key === 'prefixItems' && Array.isArray(value) && value.length > 0 && schema.items === undefined) {
+      const lowered = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs));
+      out.items = lowered.length === 1 ? lowered[0] : { anyOf: lowered };
+    } else if (key === 'additionalProperties' && plainObject(value)) {
+      out.additionalProperties = lowerSchema(value, false, rootSchema, seenRefs);
+    } else if (['anyOf', 'oneOf', 'allOf'].includes(key) && Array.isArray(value) && value.length > 0) {
+      out[key] = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs));
+    } else if (['$defs', 'definitions'].includes(key) && plainObject(value)) {
+      out[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child, false, rootSchema, seenRefs)]));
+    } else if (key === 'const' && out.enum === undefined) {
+      out.enum = [value];
+    }
+  }
+  if (out.type === undefined) {
     if (out.properties !== undefined || out.required !== undefined || out.additionalProperties !== undefined) out.type = 'object';
     else if (out.items !== undefined) out.type = 'array';
   }
-  if ((out.type === 'object' || Array.isArray(out.type) && out.type.includes('object')) && out.properties === undefined) out.properties = {};
-  if ((out.type === 'array' || Array.isArray(out.type) && out.type.includes('array')) && out.items === undefined) out.items = {};
-  if (root && !out.$ref) {
-    if (out.type === undefined) out.type = 'object';
-    if (out.type === 'object' && out.properties === undefined) out.properties = {};
+  if (out.type !== undefined && !schemaTypeIncludes(out.type, 'object')) {
+    delete out.properties;
+    delete out.required;
+    delete out.additionalProperties;
+  }
+  if (schemaTypeIncludes(out.type, 'object') && out.properties === undefined) out.properties = {};
+  if (schemaTypeIncludes(out.type, 'object') && Array.isArray(out.required)) {
+    const validRequired = out.required.filter((name) => Object.hasOwn(out.properties, name));
+    if (validRequired.length) out.required = validRequired;
+    else delete out.required;
+  }
+  if (schemaTypeIncludes(out.type, 'array') && out.items === undefined) out.items = {};
+  if (root) {
+    flattenRootCombinators(out, rootSchema);
+    out.type = 'object';
+    if (!plainObject(out.properties)) out.properties = {};
+    if (Array.isArray(out.required)) {
+      const validRequired = out.required.filter((name) => Object.hasOwn(out.properties, name));
+      if (validRequired.length) out.required = validRequired;
+      else delete out.required;
+    }
   }
   return out;
 }

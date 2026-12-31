@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { responseValidationError } from '../src/response-validation.js';
+import { callerRejectionError, classifyCallerErrorCategory, responseValidationError } from '../src/response-validation.js';
 import { classifySseEvent } from '../src/upstream-outcomes.js';
 import { createPublicResponsesState, decodeSseBlock, normalizePublicResponsesEvent } from '../src/openai-streaming.js';
 
@@ -52,4 +52,48 @@ test('rejects unbounded or unrecognized messages and redacts unsafe parameters',
   assert.equal(responseValidationError({ error: { code: 'invalid_parameter', param: 'input[1].content' } }, '/v1/chat/completions').param, 'messages');
   assert.equal(classifySseEvent({ type: 'error', status: 429, error: { type: 'invalid_request_error', code: 'unknown_parameter' } }).class, 'quota');
   assert.equal(classifySseEvent({ type: 'error', status: 500, error: { type: 'invalid_request_error', code: 'unknown_parameter' } }).class, 'transient');
+});
+
+test('surfaces sanitized invalid_schema errors and classifies schema failure sub-reasons without echoing provider text', () => {
+  const paramBody = {
+    error: {
+      type: 'invalid_request_error',
+      code: 'invalid_function_parameters',
+      param: 'tools',
+      message: 'private schema details for secret_tool'
+    }
+  };
+  const paramError = responseValidationError(paramBody);
+  assert.deepEqual(paramError, {
+    type: 'invalid_request_error',
+    code: 'invalid_function_parameters',
+    param: 'tools',
+    message: 'upstream rejected parameter tools (invalid_function_parameters)'
+  });
+
+  const cases = [
+    ['Tool schema error: array schema missing items in secret_field', 'invalid_schema:missing_items'],
+    ['Invalid tool schema: top-level oneOf is not permitted for secret_tool', 'invalid_schema:top_level_combinator'],
+    ['Invalid tool schema: required includes missing property secret_prop', 'invalid_schema:required_mismatch'],
+    ['Tool schema error: unresolved $ref #/$defs/SecretNode', 'invalid_schema:ref'],
+    ['Tool schema error: enum must be non-empty on secret_enum', 'invalid_schema:enum'],
+    ['Tool schema error: schema nesting depth exceeds limit', 'invalid_schema:complexity_limit']
+  ];
+  for (const [message, expectedCategory] of cases) {
+    const body = { error: { type: 'invalid_request_error', param: 'tools', message } };
+    const diag = classifyCallerErrorCategory(body);
+    assert.equal(diag.category, expectedCategory);
+    assert.equal(diag.upstreamCode, 'invalid_schema');
+    assert.equal(diag.param, 'tools');
+
+    const rejected = callerRejectionError(400, body, '/v1/responses', { allowGenericBadRequest: true });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(rejected.error, {
+      type: 'invalid_request_error',
+      code: 'invalid_schema',
+      message: 'upstream rejected parameter tools (invalid_schema)',
+      param: 'tools'
+    });
+    assert.equal(JSON.stringify(rejected).includes('secret'), false);
+  }
 });
