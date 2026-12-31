@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AdapterError, adaptChatRequest, adaptResponsesRequest, customToolNamespaces } from '../src/openai-adapters.js';
+import { AdapterError, adaptChatRequest, adaptResponsesRequest, customToolNamespaces, lowerBackendNonStrictFunctionTools, lowerNonStrictFunctionTools } from '../src/openai-adapters.js';
 
 function assertAdapterError(fn, { code = 'invalid_request', param }) {
   assert.throws(fn, (error) => {
@@ -778,4 +778,116 @@ test('hardens non-strict function tool schemas against common MCP and Codex sche
     properties: { items: { type: 'array', items: {} } },
     required: ['items']
   });
+});
+
+test('keeps encrypted: true markers inside namespace tools during public lowering while dropping them from top-level functions', () => {
+  const collaborationNamespace = {
+    type: 'namespace',
+    name: 'collaboration',
+    description: 'Tools for spawning and managing sub-agents.',
+    tools: [
+      {
+        type: 'function',
+        name: 'spawn_agent',
+        description: 'Spawn a sub-agent.',
+        strict: false,
+        parameters: {
+          type: 'object',
+          properties: {
+            message: { type: 'string', description: 'Initial task.', encrypted: true },
+            items: {
+              type: 'array',
+              description: 'Structured input items.',
+              items: {
+                type: 'object',
+                properties: {
+                  type: { type: 'string', description: 'Item type.' },
+                  text: { type: 'string', description: 'Text content.' }
+                },
+                additionalProperties: false
+              }
+            },
+            fork_context: { type: 'boolean', description: 'Fork context.' }
+          },
+          required: ['message'],
+          additionalProperties: false
+        }
+      },
+      {
+        type: 'function',
+        name: 'note_add',
+        description: 'Test every schema position.',
+        strict: false,
+        parameters: {
+          type: 'object',
+          properties: {
+            message: { type: 'string', encrypted: true, title: 'dropped' },
+            notes: { type: 'array', items: { type: 'string', encrypted: true } },
+            choice: { anyOf: [{ type: 'string', encrypted: true }, { type: 'null' }] },
+            named: { $ref: '#/$defs/secret' },
+            loose: { type: 'string', encrypted: 'yes' },
+            off: { type: 'string', encrypted: false },
+            encrypted: { type: 'boolean' }
+          },
+          $defs: { secret: { type: 'string', encrypted: true } },
+          additionalProperties: { type: 'string', encrypted: true },
+          required: ['message']
+        }
+      }
+    ]
+  };
+  const topLevelFn = {
+    type: 'function',
+    name: 'send_message',
+    description: 'Top-level function.',
+    strict: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string' },
+        message: { type: 'string', description: 'Message text.', encrypted: true }
+      },
+      required: ['target', 'message'],
+      additionalProperties: false
+    }
+  };
+
+  const adapted = adaptResponsesRequest({
+    model: 'gpt-6.2-sol',
+    input: 'hi',
+    tools: [collaborationNamespace, topLevelFn]
+  });
+
+  // Collaboration tool schema is preserved identically including encrypted: true
+  assert.deepEqual(adapted.tools[0].tools[0], collaborationNamespace.tools[0]);
+  // Every schema position in namespace keeps only boolean encrypted: true and drops unsupported keys
+  assert.deepEqual(adapted.tools[0].tools[1].parameters, {
+    type: 'object',
+    properties: {
+      message: { type: 'string', encrypted: true },
+      notes: { type: 'array', items: { type: 'string', encrypted: true } },
+      choice: { anyOf: [{ type: 'string', encrypted: true }, { type: 'null' }] },
+      named: { $ref: '#/$defs/secret' },
+      loose: { type: 'string' },
+      off: { type: 'string' },
+      encrypted: { type: 'boolean' }
+    },
+    $defs: { secret: { type: 'string', encrypted: true } },
+    additionalProperties: { type: 'string', encrypted: true },
+    required: ['message']
+  });
+  // Top-level function still loses encrypted: true
+  assert.deepEqual(adapted.tools[1].parameters.properties.message, {
+    type: 'string',
+    description: 'Message text.'
+  });
+
+  // lowerNonStrictFunctionTools matches public behavior; lowerBackendNonStrictFunctionTools leaves namespaces untouched
+  const loweredPublic = lowerNonStrictFunctionTools([collaborationNamespace, topLevelFn]);
+  assert.equal(loweredPublic[0].tools[0].parameters.properties.message.encrypted, true);
+  assert.equal('encrypted' in loweredPublic[1].parameters.properties.message, false);
+
+  const loweredBackend = lowerBackendNonStrictFunctionTools([collaborationNamespace, topLevelFn]);
+  assert.equal(loweredBackend[0], collaborationNamespace);
+  assert.equal('encrypted' in loweredBackend[1].parameters.properties.message, false);
 });

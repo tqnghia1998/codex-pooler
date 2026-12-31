@@ -72,6 +72,7 @@ test('surfaces sanitized invalid_schema errors and classifies schema failure sub
   });
 
   const cases = [
+    ["Tool 'collaboration.spawn_agent' is reserved for use by this model and must match the configured schema", 'invalid_schema:reserved_schema'],
     ['Tool schema error: array schema missing items in secret_field', 'invalid_schema:missing_items'],
     ['Invalid tool schema: top-level oneOf is not permitted for secret_tool', 'invalid_schema:top_level_combinator'],
     ['Invalid tool schema: required includes missing property secret_prop', 'invalid_schema:required_mismatch'],

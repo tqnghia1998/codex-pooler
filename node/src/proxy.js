@@ -17,7 +17,7 @@ import { projectCodexCatalog } from './codex-catalog-contract.js';
 import { codexHostHealthForStore, withCodexHostHealth } from './codex-host-health.js';
 import { captureCodexCookies, codexCookieHeaders } from './codex-cookies.js';
 import { ensureProviderCredentials, refreshProviderCredentials } from './providers.js';
-import { AdapterError, adaptChatRequest, adaptResponsesRequest, toolNamespaces, lowerNonStrictFunctionTools, validateToolOutputImages, withoutUserIdentifier } from './openai-adapters.js';
+import { AdapterError, adaptChatRequest, adaptResponsesRequest, toolNamespaces, lowerBackendNonStrictFunctionTools, validateToolOutputImages, withoutUserIdentifier } from './openai-adapters.js';
 import { codexHostUnavailable, pacingUnavailable, upstreamFailure } from './public-errors.js';
 import { DEFAULT_INGRESS_LIMITS, HttpError, hasDuplicateHost } from './http-ingress.js';
 import { callerRejectionError, classifyCallerErrorCategory } from './response-validation.js';
@@ -2117,7 +2117,7 @@ function normalizeNativeCodexInput(payload) {
       .map(cleanNativeInputItem);
   }
   if (!nativeToolResultContinuation(payload)) delete payload.previous_response_id;
-  payload.tools = removeEncryptedSchemaMarkers(lowerNonStrictFunctionTools(payload.tools));
+  payload.tools = removeBackendEncryptedSchemaMarkers(lowerBackendNonStrictFunctionTools(payload.tools));
 }
 
 function nativeToolResultContinuation(payload) {
@@ -2130,11 +2130,20 @@ function cleanNativeInputItem(item) {
   return typeof id === 'string' && /^[^_]+_.+$/.test(id) ? item : Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'id'));
 }
 
+function removeBackendEncryptedSchemaMarkers(tools) {
+  if (!Array.isArray(tools)) return tools;
+  return tools.map((tool) => {
+    if (!plainObject(tool) || tool.type === 'namespace') return tool;
+    if (tool.type === 'function' && tool.strict !== true) return removeEncryptedSchemaMarkers(tool);
+    return tool;
+  });
+}
+
 function removeEncryptedSchemaMarkers(value) {
   if (Array.isArray(value)) return value.map(removeEncryptedSchemaMarkers);
   if (!plainObject(value)) return value;
   return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => key !== 'encrypted_content' && key !== 'encrypted_content_marker')
+    .filter(([key, child]) => key !== 'encrypted_content' && key !== 'encrypted_content_marker' && !(key === 'encrypted' && child === true))
     .map(([key, child]) => [key, removeEncryptedSchemaMarkers(child)]));
 }
 

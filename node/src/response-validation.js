@@ -339,7 +339,9 @@ function isSchemaCategory(category) {
 }
 
 function schemaFailureReason(text) {
+  if (/\breserved\b.*\bschema\b|\bconfigured schema\b/i.test(text)) return 'reserved_schema';
   if (/array schema missing items|\bmissing items\b|\bitems\b.*required/i.test(text)) return 'missing_items';
+  if (/\bmissing\b.*\bproperties\b|\bproperties\b.*required/i.test(text)) return 'missing_properties';
   if (/\badditionalProperties\b/i.test(text)) return 'additional_properties';
   if (/\brequired\b.*(?:propert|supply|missing|include|extra|must)|(?:propert|missing).*\brequired\b/i.test(text)) return 'required_mismatch';
   if (/\b(?:oneOf|anyOf|allOf)\b.*(?:not permitted|not supported|top[- ]level|root)|(?:top[- ]level|root).*\b(?:oneOf|anyOf|allOf)\b/i.test(text)) return 'top_level_combinator';

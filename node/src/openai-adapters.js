@@ -713,19 +713,27 @@ function validateInputUpdates(input) {
 const JSON_SCHEMA_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'object', 'array', 'null']);
 
 export function lowerNonStrictFunctionTools(tools) {
-  return Array.isArray(tools) ? tools.map(lowerTool) : tools;
+  return Array.isArray(tools) ? tools.map((tool) => lowerTool(tool, false)) : tools;
 }
 
-function lowerTool(tool) {
+export function lowerBackendNonStrictFunctionTools(tools) {
+  return Array.isArray(tools)
+    ? tools.map((tool) => (plainObject(tool) && tool.type === 'namespace' ? tool : lowerTool(tool, false)))
+    : tools;
+}
+
+function lowerTool(tool, keepEncryptedMarkers = false) {
   if (!plainObject(tool)) return tool;
-  if (tool.type === 'namespace' && Array.isArray(tool.tools)) return { ...tool, tools: tool.tools.map(lowerTool) };
+  if (tool.type === 'namespace' && Array.isArray(tool.tools)) {
+    return { ...tool, tools: tool.tools.map((child) => lowerTool(child, true)) };
+  }
   if (tool.type === 'function' && tool.strict !== true) {
     let next = tool;
     if (plainObject(tool.parameters) || typeof tool.parameters === 'boolean') {
-      next = { ...next, parameters: lowerSchema(tool.parameters, true, tool.parameters) };
+      next = { ...next, parameters: lowerSchema(tool.parameters, true, tool.parameters, new Set(), keepEncryptedMarkers) };
     }
     if (plainObject(tool.output_schema) || typeof tool.output_schema === 'boolean') {
-      next = { ...next, output_schema: lowerSchema(tool.output_schema, true, tool.output_schema) };
+      next = { ...next, output_schema: lowerSchema(tool.output_schema, true, tool.output_schema, new Set(), keepEncryptedMarkers) };
     }
     return next;
   }
@@ -762,7 +770,7 @@ function schemaTypeIncludes(type, expected) {
   return type === expected || (Array.isArray(type) && type.includes(expected));
 }
 
-function flattenRootCombinators(out, rootSchema) {
+function flattenRootCombinators(out, rootSchema, keepEncryptedMarkers = false) {
   const combinators = ['allOf', 'anyOf', 'oneOf'].filter((key) => Array.isArray(out[key]) && out[key].length > 0);
   if (!combinators.length) return;
   const properties = plainObject(out.properties) ? { ...out.properties } : {};
@@ -773,7 +781,7 @@ function flattenRootCombinators(out, rootSchema) {
     const branchRequiredSets = [];
     for (const branch of branches) {
       const resolved = branch?.$ref
-        ? lowerSchema(resolveLocalSchemaRef(branch.$ref, rootSchema), false, rootSchema)
+        ? lowerSchema(resolveLocalSchemaRef(branch.$ref, rootSchema), false, rootSchema, new Set(), keepEncryptedMarkers)
         : branch;
       if (!plainObject(resolved)) continue;
       if (plainObject(resolved.properties)) {
@@ -812,7 +820,7 @@ function flattenRootCombinators(out, rootSchema) {
   }
 }
 
-function lowerSchema(schema, root = false, rootSchema = schema, seenRefs = new Set()) {
+function lowerSchema(schema, root = false, rootSchema = schema, seenRefs = new Set(), keepEncryptedMarkers = false) {
   if (typeof schema === 'boolean') return root ? { type: 'object', properties: {} } : {};
   if (!plainObject(schema)) return root ? { type: 'object', properties: {} } : {};
   if (root && typeof schema.$ref === 'string') {
@@ -820,12 +828,14 @@ function lowerSchema(schema, root = false, rootSchema = schema, seenRefs = new S
     if (target && !seenRefs.has(schema.$ref)) {
       const merged = { ...schema, ...target };
       delete merged.$ref;
-      return lowerSchema(merged, true, rootSchema, new Set([...seenRefs, schema.$ref]));
+      return lowerSchema(merged, true, rootSchema, new Set([...seenRefs, schema.$ref]), keepEncryptedMarkers);
     }
   }
   if (!root && typeof schema.$ref === 'string') {
     if (resolveLocalSchemaRef(schema.$ref, rootSchema)) {
-      return { $ref: schema.$ref };
+      return keepEncryptedMarkers && schema.encrypted === true
+        ? { $ref: schema.$ref, encrypted: true }
+        : { $ref: schema.$ref };
     }
   }
   const out = {};
@@ -833,26 +843,27 @@ function lowerSchema(schema, root = false, rootSchema = schema, seenRefs = new S
   for (const [key, value] of Object.entries(schema)) {
     if (key === 'description' && typeof value === 'string') out.description = value;
     else if (key === 'enum' && Array.isArray(value) && value.length > 0) out.enum = value;
+    else if (key === 'encrypted' && value === true && keepEncryptedMarkers) out.encrypted = true;
     else if (key === 'required' && Array.isArray(value) && value.every((v) => typeof v === 'string')) out.required = [...new Set(value)];
     else if (key === 'additionalProperties' && typeof value === 'boolean') out.additionalProperties = value;
     else if (key === 'type') {
       const normalizedType = normalizeSchemaType(value, nullable);
       if (normalizedType !== undefined) out.type = normalizedType;
     } else if (key === 'properties' && plainObject(value)) {
-      out.properties = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child, false, rootSchema, seenRefs)]));
+      out.properties = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child, false, rootSchema, seenRefs, keepEncryptedMarkers)]));
     } else if (key === 'items' && (plainObject(value) || typeof value === 'boolean')) {
-      out.items = lowerSchema(value, false, rootSchema, seenRefs);
+      out.items = lowerSchema(value, false, rootSchema, seenRefs, keepEncryptedMarkers);
     } else if (key === 'items' && Array.isArray(value)) {
-      out.items = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs));
+      out.items = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs, keepEncryptedMarkers));
     } else if (key === 'prefixItems' && Array.isArray(value) && value.length > 0 && schema.items === undefined) {
-      const lowered = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs));
+      const lowered = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs, keepEncryptedMarkers));
       out.items = lowered.length === 1 ? lowered[0] : { anyOf: lowered };
     } else if (key === 'additionalProperties' && plainObject(value)) {
-      out.additionalProperties = lowerSchema(value, false, rootSchema, seenRefs);
+      out.additionalProperties = lowerSchema(value, false, rootSchema, seenRefs, keepEncryptedMarkers);
     } else if (['anyOf', 'oneOf', 'allOf'].includes(key) && Array.isArray(value) && value.length > 0) {
-      out[key] = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs));
+      out[key] = value.map((child) => lowerSchema(child, false, rootSchema, seenRefs, keepEncryptedMarkers));
     } else if (['$defs', 'definitions'].includes(key) && plainObject(value)) {
-      out[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child, false, rootSchema, seenRefs)]));
+      out[key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, lowerSchema(child, false, rootSchema, seenRefs, keepEncryptedMarkers)]));
     } else if (key === 'const' && out.enum === undefined) {
       out.enum = [value];
     }
@@ -874,7 +885,7 @@ function lowerSchema(schema, root = false, rootSchema = schema, seenRefs = new S
   }
   if (schemaTypeIncludes(out.type, 'array') && out.items === undefined) out.items = {};
   if (root) {
-    flattenRootCombinators(out, rootSchema);
+    flattenRootCombinators(out, rootSchema, keepEncryptedMarkers);
     out.type = 'object';
     if (!plainObject(out.properties)) out.properties = {};
     if (Array.isArray(out.required)) {
